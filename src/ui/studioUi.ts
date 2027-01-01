@@ -7,6 +7,7 @@ import type {
   RatingGrade,
   SquishyDef,
   SquishyPhase,
+  StudioTheme,
 } from '../types/game';
 import {
   RARITY_META,
@@ -28,6 +29,7 @@ import { drawMiniPreview } from '../render/dessertShapes';
 
 export interface UiHudSnapshot {
   mode: GameMode;
+  studioTheme: StudioTheme;
   zenMode: boolean;
   muted: boolean;
   danmakuEnabled: boolean;
@@ -41,6 +43,7 @@ export interface UiHudSnapshot {
   activeLayerIndex: number;
   totalLayers: number;
   pressPressure: number; // 0..1
+  brokenPercent: number; // 0..100
   knockPrimeCount: number;
   lastCrispness: number; // 0..100
   currentRating?: RatingGrade;
@@ -64,6 +67,7 @@ export interface StudioUiCallbacks {
   onToggleMute(): void;
   onToggleDanmaku(): void;
   onToggleZen(): void;
+  onToggleTheme(): void;
   onTriggerFever(): void;
   onDiySmash(recipe: DiyRecipe): void;
   onDiyDipPreviewSound(): void;
@@ -90,7 +94,90 @@ function getSquishySignature(def: SquishyDef): string {
   const layerSig = def.layers
     .map((l) => `${l.color}:${l.material}:${l.topping}`)
     .join('|');
-  return `${def.id}::${def.shape}::${def.rarity}::${layerSig}`;
+  return `${def.id}::${def.shape}::${def.rarity}::${def.spriteUrl ?? ''}::${layerSig}`;
+}
+
+type StudioIconName =
+  | 'sun'
+  | 'moon'
+  | 'volumeOn'
+  | 'volumeOff'
+  | 'danmaku'
+  | 'zen'
+  | 'squeegee'
+  | 'next';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createStudioIcon(name: StudioIconName, size = 17): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const add = (tag: string, attrs: Record<string, string>) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  };
+
+  switch (name) {
+    case 'sun':
+      add('circle', { cx: '12', cy: '12', r: '4.2' });
+      add('path', {
+        d: 'M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.55 1.55M17.52 17.52l1.55 1.55M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.55-1.55M17.52 6.48l1.55-1.55',
+      });
+      break;
+    case 'moon':
+      add('path', {
+        d: 'M20.2 14.4A8.2 8.2 0 0 1 9.6 3.8a8.4 8.4 0 1 0 10.6 10.6Z',
+      });
+      break;
+    case 'volumeOn':
+      add('path', { d: 'M11 5.5 6.4 9.2H3.5v5.6h2.9L11 18.5V5.5Z' });
+      add('path', { d: 'M15.4 8.8a4.5 4.5 0 0 1 0 6.4' });
+      add('path', { d: 'M18.4 6.2a8.2 8.2 0 0 1 0 11.6' });
+      break;
+    case 'volumeOff':
+      add('path', { d: 'M11 5.5 6.4 9.2H3.5v5.6h2.9L11 18.5V5.5Z' });
+      add('path', { d: 'm16 9.5 5 5M21 9.5l-5 5' });
+      break;
+    case 'danmaku':
+      add('path', {
+        d: 'M5 6.5h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7.8L7 20.5v-3H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z',
+      });
+      add('path', { d: 'M7.5 11.2h6M7.5 14.2h9' });
+      break;
+    case 'zen':
+      add('path', {
+        d: 'M19.5 4.5c-5.5.4-10.4 3.4-12.7 8.4-1 2.2-1.2 4.3-1.1 6.1 1.8.1 3.9-.1 6.1-1.1 5-2.3 8-7.2 7.7-13.4Z',
+      });
+      add('path', { d: 'M5.7 19c2.2-2.6 5.2-5.4 9.3-8.1' });
+      break;
+    case 'squeegee':
+      // Clean minimalist silicone scraper blade + handle
+      add('path', { d: 'M4 8.5h16a1.5 1.5 0 0 1 1.5 1.5v1.6a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 11.6V10A1.5 1.5 0 0 1 4 8.5Z' });
+      add('path', { d: 'M5.5 8.5V6a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v2.5' });
+      add('path', { d: 'M12 13.1V19a1.8 1.8 0 0 1-1.8 1.8h-.4' });
+      break;
+    case 'next':
+      add('path', { d: 'M20 7v5h-5' });
+      add('path', { d: 'M4 17v-5h5' });
+      add('path', {
+        d: 'M6.4 9.2A7 7 0 0 1 18.8 7.5L20 9M17.6 14.8A7 7 0 0 1 5.2 16.5L4 15',
+      });
+      break;
+  }
+
+  return svg;
 }
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
@@ -107,12 +194,12 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
 function defaultPhaseHint(phase: SquishyPhase): string {
   switch (phase) {
     case 'intact':
-      return '👆 轻点敲壳验脆 · 长按蓄力捏爆';
+      return '轻点敲壳听脆声 · 按压或划动把脆皮一片片捏碎';
     case 'cracking':
-      return '💥 裂纹蔓延中！继续按住捏破下一层脆壳';
+      return '脆壳开裂中 · 继续戳或划开剩余脆皮，越捏越碎！';
     case 'shattered':
     case 'kneading':
-      return '✨ 继续揉捏听踩雪声，或盖章换下一个！';
+      return '继续揉捏听踩雪声与混色拉丝 · 盖章评级或换下一颗';
   }
 }
 
@@ -136,11 +223,13 @@ export class StudioUI {
 
   private readonly rarityPillEl: HTMLSpanElement;
   private readonly activeNameEl: HTMLSpanElement;
+  private readonly brokenBadgeEl: HTMLSpanElement;
   private readonly layerPipsEl: HTMLDivElement;
   private readonly feverBtn: HTMLButtonElement;
   private readonly feverFillEl: HTMLSpanElement;
   private readonly feverTextEl: HTMLSpanElement;
 
+  private readonly btnTheme: HTMLButtonElement;
   private readonly btnMute: HTMLButtonElement;
   private readonly btnDanmaku: HTMLButtonElement;
   private readonly btnZen: HTMLButtonElement;
@@ -191,6 +280,7 @@ export class StudioUI {
   private currentMode: GameMode = 'blindbox';
   private zenMode = false;
   private danmakuEnabled = true;
+  private lastTheme: StudioTheme | null = null;
   private lastScore = -1;
   private lastCombo = -1;
   private lastMuted: boolean | null = null;
@@ -198,6 +288,7 @@ export class StudioUI {
   private lastZenState: boolean | null = null;
   private lastModeState: GameMode | null = null;
   private lastActiveHeaderKey = '';
+  private lastBrokenBadgeKey = '';
   private lastLayerPipsKey = '';
   private lastFeverKey = '';
   private lastHintText = '';
@@ -225,12 +316,13 @@ export class StudioUI {
 
     // 1. Shell & full-viewport stage canvas
     this.shell = createEl('div', 'studio-shell');
+    this.shell.dataset.theme = 'slate';
     this.shell.dataset.zen = 'false';
     this.shell.dataset.modalOpen = 'false';
 
     this.canvas = createEl('canvas');
     this.canvas.id = 'stage-canvas';
-    this.canvas.setAttribute('aria-label', '多巴胺脆皮盲盒互动台');
+    this.canvas.setAttribute('aria-label', '脆皮捏捏工坊互动台');
     this.shell.appendChild(this.canvas);
 
     // 2. Danmaku stream layer (upper safe band)
@@ -256,17 +348,17 @@ export class StudioUI {
 
     const brandPill = createEl('div', 'cream-capsule brand-pill');
     const brandMark = createEl('span', 'brand-mark');
-    const candyEmoji = createEl('span', 'brand-candy', '🍬');
+    const brandDot = createEl('span', 'brand-candy', '✦');
     const brandText = createEl('span', 'brand-text-full', '爽捏之');
-    brandMark.append(candyEmoji, brandText);
+    brandMark.append(brandDot, brandText);
 
     const scoreDivider = createEl('span', 'score-divider');
     const scoreReadout = createEl('span', 'score-readout');
     this.scoreValueEl = createEl('span', 'score-value', '0');
-    const scoreLabel = createEl('span', 'score-label', '分');
+    const scoreLabel = createEl('span', 'score-label', 'pts');
     scoreReadout.append(this.scoreValueEl, scoreLabel);
 
-    this.comboChipEl = createEl('span', 'combo-chip', '🔥×2');
+    this.comboChipEl = createEl('span', 'combo-chip', '×2');
     this.comboChipEl.hidden = true;
 
     brandPill.append(brandMark, scoreDivider, scoreReadout, this.comboChipEl);
@@ -277,10 +369,7 @@ export class StudioUI {
     this.modeBtnBlindbox = createEl('button', 'mode-btn is-active');
     this.modeBtnBlindbox.id = 'btn-mode-blindbox';
     this.modeBtnBlindbox.type = 'button';
-    this.modeBtnBlindbox.append(
-      createEl('span', 'mode-btn-emoji', '🎁'),
-      createEl('span', undefined, '盲盒台')
-    );
+    this.modeBtnBlindbox.append(createEl('span', undefined, '盲盒台'));
     this.modeBtnBlindbox.addEventListener('click', () => {
       this.callbacks.onChangeMode('blindbox');
     });
@@ -294,7 +383,6 @@ export class StudioUI {
       `0/${SQUISHY_CATALOG.length}`
     );
     this.modeBtnCollection.append(
-      createEl('span', 'mode-btn-emoji', '📖'),
       createEl('span', undefined, '图鉴'),
       this.modeCollectionCountEl
     );
@@ -307,10 +395,7 @@ export class StudioUI {
     this.modeBtnDiy = createEl('button', 'mode-btn');
     this.modeBtnDiy.id = 'btn-mode-diy';
     this.modeBtnDiy.type = 'button';
-    this.modeBtnDiy.append(
-      createEl('span', 'mode-btn-emoji', '🎨'),
-      createEl('span', undefined, 'DIY裹蜡')
-    );
+    this.modeBtnDiy.append(createEl('span', undefined, 'DIY裹蜡'));
     this.modeBtnDiy.addEventListener('click', () => {
       this.callbacks.onChangeMode(
         this.currentMode === 'diy' ? 'blindbox' : 'diy'
@@ -324,52 +409,71 @@ export class StudioUI {
     );
     topLeft.append(brandPill, modeSwitch);
 
-    // Top Center: Active Squishy Name + Rarity + Multi-layer Pips + Fever Bar
+    // Top Center: Active Squishy Name + Rarity + Cracked Progress + Layer Pips + Fever Bar
     const topCenter = createEl('div', 'top-center');
     const centerCapsule = createEl('div', 'cream-capsule center-capsule');
 
     const activeMeta = createEl('div', 'active-meta');
-    this.rarityPillEl = createEl('span', 'rarity-pill', '经典款');
-    this.activeNameEl = createEl('span', 'active-name', '海盐脆皮黄油条');
+    this.rarityPillEl = createEl('span', 'rarity-pill', '招牌款');
+    this.activeNameEl = createEl('span', 'active-name', '巨型霜雾脆皮蓝莓');
+    this.brokenBadgeEl = createEl('span', 'broken-badge', '已碎 0%');
+    this.brokenBadgeEl.hidden = true;
     this.layerPipsEl = createEl('div', 'layer-pips');
     this.layerPipsEl.setAttribute('aria-label', '脆皮层数');
-    activeMeta.append(this.rarityPillEl, this.activeNameEl, this.layerPipsEl);
+    activeMeta.append(
+      this.rarityPillEl,
+      this.activeNameEl,
+      this.brokenBadgeEl,
+      this.layerPipsEl
+    );
 
     this.feverBtn = createEl('button', 'fever-btn');
     this.feverBtn.id = 'btn-fever';
     this.feverBtn.type = 'button';
-    this.feverBtn.title = '攒满能量触发 10 秒多巴胺糖豆暴走狂欢！';
+    this.feverBtn.title = '攒满能量触发 10 秒糖豆暴走狂欢！';
     this.feverFillEl = createEl('span', 'fever-fill');
     this.feverTextEl = createEl('span', 'fever-text', '⚡ 狂欢 0%');
     this.feverBtn.append(this.feverFillEl, this.feverTextEl);
     this.feverBtn.addEventListener('click', () => {
       if (this.feverActive) {
-        this.showToast('🔥 狂欢进行中！疯狂划屏捏爆彩虹脆糖！', 'dopamine');
+        this.showToast('狂欢进行中！划屏连爆彩虹脆糖！', 'dopamine');
       } else if (this.feverReadyToClick) {
         this.callbacks.onTriggerFever();
       } else {
-        this.showToast('⚡ 继续捏爆或揉捏攒满狂欢条，解锁全屏糖豆扫荡！', 'info');
+        this.showToast('继续捏脆或揉捏攒满狂欢条，解锁全屏糖豆扫荡！', 'info');
       }
     });
 
     centerCapsule.append(activeMeta, this.feverBtn);
     topCenter.appendChild(centerCapsule);
 
-    // Top Right: Audio Mute, Danmaku, Zen ASMR
+    // Top Right: Tabletop Theme, Audio Mute, Danmaku, Zen ASMR
     const topRight = createEl('div', 'top-right');
 
-    this.btnMute = createEl('button', 'icon-btn', '🔊');
+    this.btnTheme = createEl('button', 'icon-btn icon-btn-theme');
+    this.btnTheme.id = 'btn-theme';
+    this.btnTheme.type = 'button';
+    this.btnTheme.title = '切换深石台 / 奶油微水泥桌面 (T)';
+    this.btnTheme.setAttribute('aria-label', '切换桌面风格');
+    this.btnTheme.appendChild(createStudioIcon('sun', 17));
+    this.btnTheme.addEventListener('click', () =>
+      this.callbacks.onToggleTheme()
+    );
+
+    this.btnMute = createEl('button', 'icon-btn');
     this.btnMute.id = 'btn-mute';
     this.btnMute.type = 'button';
-    this.btnMute.title = '切换 ASMR 音效';
+    this.btnMute.title = '切换 ASMR 音效 (M)';
     this.btnMute.setAttribute('aria-label', '切换音效');
+    this.btnMute.appendChild(createStudioIcon('volumeOn', 17));
     this.btnMute.addEventListener('click', () => this.callbacks.onToggleMute());
 
-    this.btnDanmaku = createEl('button', 'icon-btn', '💬');
+    this.btnDanmaku = createEl('button', 'icon-btn');
     this.btnDanmaku.id = 'btn-danmaku';
     this.btnDanmaku.type = 'button';
     this.btnDanmaku.title = '切换直播间弹幕';
     this.btnDanmaku.setAttribute('aria-label', '切换弹幕');
+    this.btnDanmaku.appendChild(createStudioIcon('danmaku', 17));
     this.btnDanmaku.addEventListener('click', () =>
       this.callbacks.onToggleDanmaku()
     );
@@ -377,15 +481,15 @@ export class StudioUI {
     this.btnZen = createEl('button', 'icon-btn');
     this.btnZen.id = 'btn-zen';
     this.btnZen.type = 'button';
-    this.btnZen.title = '切换禅意纯净 ASMR 模式';
+    this.btnZen.title = '切换纯净 ASMR 禅意模式 (Z)';
     this.btnZen.setAttribute('aria-label', '切换禅意模式');
     this.btnZen.append(
-      createEl('span', undefined, '🌿'),
-      createEl('span', 'zen-btn-label', '退出禅意')
+      createStudioIcon('zen', 17),
+      createEl('span', 'zen-btn-label', '退出纯净')
     );
     this.btnZen.addEventListener('click', () => this.callbacks.onToggleZen());
 
-    topRight.append(this.btnMute, this.btnDanmaku, this.btnZen);
+    topRight.append(this.btnTheme, this.btnMute, this.btnDanmaku, this.btnZen);
 
     topBar.append(topLeft, topCenter, topRight);
     hudLayer.appendChild(topBar);
@@ -410,7 +514,7 @@ export class StudioUI {
       btn.style.setProperty('--stamp-color', meta.color);
       btn.style.setProperty('--stamp-bg', meta.bgColor);
       btn.style.setProperty('--stamp-border', meta.borderColor);
-      btn.textContent = `${meta.emoji} ${meta.label.replace(/!$/, '')}`;
+      btn.textContent = meta.label.replace(/!$/, '');
       btn.addEventListener('click', () => {
         this.triggerStampBounce(btn);
         this.callbacks.onStampRating(grade);
@@ -424,7 +528,7 @@ export class StudioUI {
     this.hintPillEl = createEl(
       'div',
       'hint-pill',
-      '👆 轻点敲壳验脆 · 长按蓄力捏爆'
+      '轻点敲壳听脆声 · 按压或划动把脆皮一片片捏碎'
     );
     this.hintPillEl.id = 'hint-pill';
 
@@ -434,7 +538,7 @@ export class StudioUI {
     // --- 4c. Bottom Blind-Box Conveyor Dock ---
     const dock = createEl('section', 'blindbox-dock');
     dock.id = 'blindbox-dock';
-    dock.setAttribute('aria-label', '盲盒传送带与桌面工具');
+    dock.setAttribute('aria-label', '盲盒托盘与桌面工具');
 
     const traySlotsWrap = createEl('div', 'tray-slots');
     for (let i = 0; i < 4; i++) {
@@ -449,8 +553,8 @@ export class StudioUI {
       layerBadge.hidden = true;
 
       const miniCanvas = createEl('canvas', 'tray-canvas');
-      miniCanvas.width = 112;
-      miniCanvas.height = 112;
+      miniCanvas.width = 128;
+      miniCanvas.height = 128;
 
       const nameEl = createEl('span', 'tray-name', '盲盒');
 
@@ -476,9 +580,11 @@ export class StudioUI {
     this.btnSqueegee.id = 'btn-squeegee';
     this.btnSqueegee.type = 'button';
     this.btnSqueegee.title = '硅胶刮板一键清台 (快捷键 C)';
+    const squeegeeIcon = createEl('span', 'candy-action-icon');
+    squeegeeIcon.appendChild(createStudioIcon('squeegee', 19));
     this.btnSqueegee.append(
-      createEl('span', 'candy-action-icon', '🧹'),
-      createEl('span', 'candy-action-label', '刮台')
+      squeegeeIcon,
+      createEl('span', 'candy-action-label', '清台')
     );
     this.btnSqueegee.addEventListener('click', () =>
       this.callbacks.onSqueegee()
@@ -488,8 +594,10 @@ export class StudioUI {
     this.btnNext.id = 'btn-next';
     this.btnNext.type = 'button';
     this.btnNext.title = '换下一颗新鲜脆皮盲盒 (快捷键 N)';
+    const nextIcon = createEl('span', 'candy-action-icon');
+    nextIcon.appendChild(createStudioIcon('next', 18));
     this.btnNext.append(
-      createEl('span', 'candy-action-icon', '🎁'),
+      nextIcon,
       createEl('span', 'candy-action-label', '换新')
     );
     this.btnNext.addEventListener('click', () =>
@@ -560,6 +668,25 @@ export class StudioUI {
     this.zenMode = state.zenMode;
     this.danmakuEnabled = state.danmakuEnabled;
 
+    // 0. Studio Theme (slate / cream)
+    if (state.studioTheme !== this.lastTheme) {
+      this.lastTheme = state.studioTheme;
+      this.shell.dataset.theme = state.studioTheme;
+      document.body.style.background =
+        state.studioTheme === 'cream' ? '#EFE9DF' : '#181A20';
+      this.btnTheme.replaceChildren(
+        createStudioIcon(state.studioTheme === 'slate' ? 'sun' : 'moon', 17)
+      );
+      this.btnTheme.title =
+        state.studioTheme === 'slate'
+          ? '切换至奶油微水泥桌面 (T)'
+          : '切换至深灰石材桌面 (T)';
+      this.btnTheme.setAttribute(
+        'aria-pressed',
+        String(state.studioTheme === 'cream')
+      );
+    }
+
     // 1. Score & Combo
     const roundedScore = Math.max(0, Math.floor(state.score));
     if (roundedScore !== this.lastScore) {
@@ -582,7 +709,7 @@ export class StudioUI {
       this.lastCombo = comboVal;
       if (comboVal >= 2) {
         this.comboChipEl.hidden = false;
-        this.comboChipEl.textContent = `🔥×${comboVal}`;
+        this.comboChipEl.textContent = `×${comboVal}`;
       } else {
         this.comboChipEl.hidden = true;
       }
@@ -634,7 +761,9 @@ export class StudioUI {
     // 4. Right Icon Controls (Mute, Danmaku, Zen)
     if (state.muted !== this.lastMuted) {
       this.lastMuted = state.muted;
-      this.btnMute.textContent = state.muted ? '🔇' : '🔊';
+      this.btnMute.replaceChildren(
+        createStudioIcon(state.muted ? 'volumeOff' : 'volumeOn', 17)
+      );
       this.btnMute.classList.toggle('is-off', state.muted);
       this.btnMute.setAttribute('aria-pressed', String(state.muted));
     }
@@ -654,18 +783,27 @@ export class StudioUI {
       this.btnZen.setAttribute('aria-pressed', String(state.zenMode));
     }
 
-    // 5. Center Capsule: Active Squishy Name + Rarity Badge
+    // 5. Center Capsule: Active Squishy Name + Rarity Badge + Live Broken %
     const def = state.activeDef;
     const activeHeaderKey = `${def.id}::${def.name}::${def.rarity}`;
     if (activeHeaderKey !== this.lastActiveHeaderKey) {
       this.lastActiveHeaderKey = activeHeaderKey;
       const rarityMeta = RARITY_META[def.rarity];
       this.rarityPillEl.textContent = rarityMeta.label;
-      this.rarityPillEl.style.color = rarityMeta.color;
-      this.rarityPillEl.style.background = rarityMeta.bgColor;
-      this.rarityPillEl.style.borderColor = rarityMeta.borderColor;
+      this.rarityPillEl.dataset.rarity = def.rarity;
       this.activeNameEl.textContent = def.name;
       this.activeNameEl.title = `${def.name} · ${def.subtitle}`;
+    }
+
+    const showBrokenBadge =
+      state.phase === 'cracking' && state.brokenPercent > 0 && state.brokenPercent < 100;
+    const brokenKey = showBrokenBadge ? `已碎 ${state.brokenPercent}%` : '';
+    if (brokenKey !== this.lastBrokenBadgeKey) {
+      this.lastBrokenBadgeKey = brokenKey;
+      this.brokenBadgeEl.hidden = !showBrokenBadge;
+      if (showBrokenBadge) {
+        this.brokenBadgeEl.textContent = brokenKey;
+      }
     }
 
     // 6. Multi-layer Crisp Pip Dots
@@ -677,7 +815,7 @@ export class StudioUI {
       this.renderLayerPips(def, layerCount, state.activeLayerIndex, state.phase);
     }
 
-    // 7. Rainbow Glossy Fever Bar
+    // 7. Sleek Champagne-Rose Fever Bar
     this.feverActive = state.feverActive;
     const clampedGauge = Math.max(0, Math.min(100, state.feverGauge));
     const displayPct = Math.round(clampedGauge);
@@ -696,18 +834,18 @@ export class StudioUI {
         this.feverFillEl.style.width = `${pctLeft.toFixed(1)}%`;
         this.feverBtn.classList.add('is-active');
         this.feverBtn.classList.remove('is-ready');
-        this.feverTextEl.textContent = `🔥 狂欢 ${timeRounded}s`;
+        this.feverTextEl.textContent = `狂欢 ${timeRounded}s`;
       } else if (clampedGauge >= 100) {
         this.feverReadyToClick = true;
         this.feverFillEl.style.width = '100%';
         this.feverBtn.classList.add('is-ready');
         this.feverBtn.classList.remove('is-active');
-        this.feverTextEl.textContent = '⚡ 暴走扫荡!';
+        this.feverTextEl.textContent = '⚡ 开启狂欢';
       } else {
         this.feverReadyToClick = false;
         this.feverFillEl.style.width = `${displayPct}%`;
         this.feverBtn.classList.remove('is-ready', 'is-active');
-        this.feverTextEl.textContent = `⚡ 狂欢 ${displayPct}%`;
+        this.feverTextEl.textContent = `⚡ ${displayPct}%`;
       }
     }
 
@@ -732,7 +870,7 @@ export class StudioUI {
     }
 
     const crispVal = Math.max(0, Math.min(100, Math.round(state.lastCrispness)));
-    const crispText = crispVal > 0 ? `脆度 ${crispVal}%` : '刚爆浆!';
+    const crispText = crispVal > 0 ? `脆度 ${crispVal}%` : '已爆浆';
     if (crispText !== this.lastCrispnessText) {
       this.lastCrispnessText = crispText;
       this.stampCrispTagEl.textContent = crispText;
@@ -832,8 +970,7 @@ export class StudioUI {
     const dot = createEl('span', 'danmaku-dot');
     dot.style.background = item.color;
 
-    const textSpan = createEl('span', undefined, item.text);
-    textSpan.style.color = item.color;
+    const textSpan = createEl('span', 'danmaku-text', item.text);
 
     pill.append(dot, textSpan);
     this.danmakuLayer.appendChild(pill);
@@ -982,7 +1119,7 @@ export class StudioUI {
     // Header
     const header = createEl('div', 'sheet-header');
     const titleGroup = createEl('div', 'sheet-title-group');
-    const title = createEl('h2', 'sheet-title', '📖 脆皮盲盒图鉴');
+    const title = createEl('h2', 'sheet-title', '脆皮盲盒图鉴');
 
     const progressPill = createEl('div', 'collection-progress-pill');
     const progressText = createEl(
@@ -1000,7 +1137,7 @@ export class StudioUI {
     const luckyBtn = createEl(
       'button',
       'lucky-draw-btn',
-      '🎲 试试手气抽新品'
+      '✦ 抽一颗新品'
     );
     luckyBtn.id = 'btn-collection-random';
     luckyBtn.type = 'button';
@@ -1031,8 +1168,8 @@ export class StudioUI {
 
     const filterDefs: Array<{ id: CollectionFilter; label: string }> = [
       { id: 'all', label: `全部 (${SQUISHY_CATALOG.length})` },
-      { id: 'dessert', label: `🍰 甜品系 (${dessertCount})` },
-      { id: 'twist', label: `🎉 整活彩蛋 (${twistCount})` },
+      { id: 'dessert', label: `手作甜品 (${dessertCount})` },
+      { id: 'twist', label: `整活彩蛋 (${twistCount})` },
     ];
 
     for (const f of filterDefs) {
@@ -1058,7 +1195,7 @@ export class StudioUI {
     const tip = createEl(
       'span',
       'collection-tip',
-      '点击已解锁款式即可立即摆上台开捏！'
+      '点击已解锁款式即可立即摆上台开捏'
     );
     toolbar.append(filterTabs, tip);
 
@@ -1080,9 +1217,9 @@ export class StudioUI {
 
     this.callbacks.onPickFromCollection(picked.id);
     if (locked.length > 0) {
-      this.showToast(`🎲 手气爆棚！抽中待解锁盲盒《${picked.name}》！`, 'dopamine');
+      this.showToast(`抽中待解锁盲盒《${picked.name}》！`, 'dopamine');
     } else {
-      this.showToast(`👑 全图鉴翻牌！《${picked.name}》已摆上甜品台！`, 'dopamine');
+      this.showToast(`全图鉴翻牌：《${picked.name}》已摆上台面`, 'dopamine');
     }
   }
 
@@ -1093,6 +1230,10 @@ export class StudioUI {
     const items = SQUISHY_CATALOG.filter((item) => {
       if (this.collectionFilter === 'all') return true;
       return item.category === this.collectionFilter;
+    }).sort((a, b) => {
+      const aUnlocked = this.collectionRecords[a.id] ? 0 : 1;
+      const bUnlocked = this.collectionRecords[b.id] ? 0 : 1;
+      return aUnlocked - bUnlocked;
     });
 
     for (const def of items) {
@@ -1110,9 +1251,7 @@ export class StudioUI {
       // Top row: Rarity pill + optional player rating stamp
       const topRow = createEl('div', 'coll-top-row');
       const rarityPill = createEl('span', 'rarity-pill', rarityMeta.label);
-      rarityPill.style.color = rarityMeta.color;
-      rarityPill.style.background = rarityMeta.bgColor;
-      rarityPill.style.borderColor = rarityMeta.borderColor;
+      rarityPill.dataset.rarity = def.rarity;
       topRow.appendChild(rarityPill);
 
       if (unlocked && record?.rating) {
@@ -1120,19 +1259,17 @@ export class StudioUI {
         const stampBadge = createEl(
           'span',
           'coll-stamp-badge',
-          `${ratingMeta.emoji} ${ratingMeta.shortLabel}`
+          ratingMeta.shortLabel
         );
         stampBadge.style.color = ratingMeta.color;
-        stampBadge.style.background = ratingMeta.bgColor;
+        stampBadge.style.borderColor = ratingMeta.color;
         topRow.appendChild(stampBadge);
       } else if (def.layers.length > 1) {
         const multiBadge = createEl(
           'span',
-          'coll-stamp-badge',
+          'coll-stamp-badge is-multi',
           `${def.layers.length}层壳`
         );
-        multiBadge.style.color = '#d63376';
-        multiBadge.style.background = '#ffe8f2';
         topRow.appendChild(multiBadge);
       }
       card.appendChild(topRow);
@@ -1141,8 +1278,8 @@ export class StudioUI {
       const previewWrap = createEl('div', 'coll-preview-wrap');
       if (unlocked) {
         const miniCanvas = createEl('canvas', 'coll-canvas');
-        miniCanvas.width = 176;
-        miniCanvas.height = 176;
+        miniCanvas.width = 180;
+        miniCanvas.height = 180;
         drawMiniPreview(miniCanvas, def);
         previewWrap.appendChild(miniCanvas);
       } else {
@@ -1158,31 +1295,31 @@ export class StudioUI {
         const stats = createEl(
           'div',
           'coll-stats',
-          `捏爆 ${record.count} 次 · 脆度 ${Math.round(record.bestCrispness)}`
+          `捏碎 ${record.count} 次 · 脆度 ${Math.round(record.bestCrispness)}`
         );
         card.appendChild(stats);
 
-        card.appendChild(createEl('span', 'coll-pick-pill', '✨ 立即开捏'));
+        card.appendChild(createEl('span', 'coll-pick-pill', '摆上台开捏'));
 
         card.addEventListener('click', () => {
           this.callbacks.onPickFromCollection(def.id);
         });
       } else {
-        card.appendChild(createEl('div', 'coll-name', '???'));
+        card.appendChild(createEl('div', 'coll-name', '未解锁款式'));
         card.appendChild(
           createEl(
             'div',
             'coll-subtitle',
             def.category === 'twist'
-              ? '整活彩蛋 · 等待盲盒拆出'
-              : '限定甜品 · 等待盲盒拆出'
+              ? '整活彩蛋 · 盲盒待揭晓'
+              : '手作限定 · 盲盒待揭晓'
           )
         );
-        card.appendChild(createEl('span', 'coll-locked-pill', '🎁 抽盲盒解锁'));
+        card.appendChild(createEl('span', 'coll-locked-pill', '盲盒随机解锁'));
 
         card.addEventListener('click', () => {
           this.showToast(
-            '🎁 神秘款藏在盲盒机里！点右上角「试试手气抽新品」可立刻召唤~',
+            '神秘款藏在盲盒机里，点右上角「抽一颗新品」可立刻召唤',
             'info'
           );
         });
@@ -1235,7 +1372,7 @@ export class StudioUI {
     const header = createEl('div', 'sheet-header');
     const titleGroup = createEl('div', 'sheet-title-group');
     titleGroup.append(
-      createEl('h2', 'sheet-title', '🎨 DIY 裹蜡甜品工坊'),
+      createEl('h2', 'sheet-title', 'DIY 裹蜡甜品工坊'),
       createEl(
         'span',
         'collection-progress-pill',
@@ -1244,7 +1381,7 @@ export class StudioUI {
     );
 
     const headerRight = createEl('div', 'sheet-header-right');
-    const randomBtn = createEl('button', 'lucky-draw-btn', '🎲 随机特调');
+    const randomBtn = createEl('button', 'lucky-draw-btn', '✦ 随机特调');
     randomBtn.id = 'btn-diy-random';
     randomBtn.type = 'button';
     randomBtn.addEventListener('click', () => this.randomizeDiyRecipe());
@@ -1285,7 +1422,7 @@ export class StudioUI {
     nameInput.id = 'diy-name-input';
     nameInput.type = 'text';
     nameInput.maxLength = 18;
-    nameInput.placeholder = '给你的作品起个可爱名字（选填）';
+    nameInput.placeholder = '给你的手作脆皮起个名字（选填）';
     nameInput.addEventListener('input', () => {
       this.diyRecipe.customName = nameInput.value;
       this.refreshDiyPreview(false);
@@ -1296,7 +1433,7 @@ export class StudioUI {
       }
     });
 
-    const smashBtn = createEl('button', 'diy-smash-btn', '💥 裹好开捏！');
+    const smashBtn = createEl('button', 'diy-smash-btn', '裹好摆台开捏');
     smashBtn.id = 'btn-diy-smash';
     smashBtn.type = 'button';
     smashBtn.addEventListener('click', () => {

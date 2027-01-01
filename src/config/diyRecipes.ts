@@ -742,7 +742,7 @@ export function buildCustomSquishy(recipe: DiyRecipe): SquishyDef {
       particleColors: [...coreMeta.spec.particleColors],
     },
     twist: secretCombo ? secretCombo.twist : 'none',
-    kawaiiFace: shapeMeta?.kawaiiFace ?? true,
+    kawaiiFace: false,
     knockHint:
       secretCombo?.knockHint ??
       `${materialMeta.soundTag}！你亲手调制的${finalName}手感超棒！`,

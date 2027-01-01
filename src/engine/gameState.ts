@@ -26,9 +26,13 @@ import {
   stepSoftbody,
 } from './softbody';
 import {
+  detachPlateAsShard,
+  findPlatesNearPoint,
   generateCrackBranch,
   generateFakeScreenCracks,
   generateShatterShards,
+  generateShellPlates,
+  subdividePlate,
 } from './voronoi';
 import type {
   CollectionRecord,
@@ -50,12 +54,14 @@ import type {
   ShardPolygon,
   ShellLayerSpec,
   ShellMaterial,
+  ShellPlate,
   SoftbodyState,
   SparkleParticle,
   SqueegeeState,
   SquishyDef,
   SquishyPhase,
   StampImprint,
+  StudioTheme,
 } from '../types/game';
 
 export const SAVE_STORAGE_KEY = 'crispy_squishy_save_v1';
@@ -69,6 +75,7 @@ const MAX_CALLOUTS = 16;
 
 export interface UiHudSnapshot {
   mode: GameMode;
+  studioTheme: StudioTheme;
   zenMode: boolean;
   muted: boolean;
   danmakuEnabled: boolean;
@@ -82,6 +89,7 @@ export interface UiHudSnapshot {
   activeLayerIndex: number;
   totalLayers: number;
   pressPressure: number; // 0..1
+  brokenPercent: number; // 0..100
   knockPrimeCount: number;
   lastCrispness: number; // 0..100
   currentRating?: RatingGrade;
@@ -276,6 +284,7 @@ export class SquishyGameEngine {
 
   // Studio modes & preferences
   private mode: GameMode = 'blindbox';
+  private studioTheme: StudioTheme = 'slate';
   private zenMode = false;
   private danmakuEnabled = true;
 
@@ -314,6 +323,11 @@ export class SquishyGameEngine {
   private layerCooldown = 0;
   private layerCrackBranches = 0;
   private nextCrackPressureThreshold = 0.16;
+  private nextChipPressure = 0.22;
+  private chipCooldown = 0;
+  private dragChipAccum = 0;
+  private brokenShellRatio = 0;
+  private marbleMix = 0;
   private faceMood: FaceMood = 'happy';
   private blushTimer = 0;
   private alarmRingTimer = 0;
@@ -353,6 +367,7 @@ export class SquishyGameEngine {
   // Simulation entities
   private softbody: SoftbodyState;
   private cracks: CrackSegment[] = [];
+  private shellPlates: ShellPlate[] = [];
   private shards: ShardPolygon[] = [];
   private gooSplats: GooSplat[] = [];
   private particles: SparkleParticle[] = [];
@@ -389,6 +404,7 @@ export class SquishyGameEngine {
 
   // ID counters
   private nextShardId = 1;
+  private nextPlateId = 1000;
   private nextDuckId = 1;
   private nextCalloutId = 1;
 
@@ -407,7 +423,7 @@ export class SquishyGameEngine {
 
     this.loadSaveData();
 
-    // Build initial 4-slot blind-box tray with iconic `butter_stick` live at slot 0
+    // Build initial 4-slot blind-box tray with flagship Giant Blueberry & viral artisanal stars
     this.trayDefs = this.buildInitialTray();
     this.selectedTrayIndex = 0;
     this.activeDef = this.trayDefs[0];
@@ -415,6 +431,7 @@ export class SquishyGameEngine {
 
     this.recomputeLayout();
     this.softbody = createSoftbody(this.cx, this.cy, this.rx, this.ry, 24);
+    this.initShellPlatesForActiveLayer();
     this.triggerPopEntrance();
   }
 
@@ -457,6 +474,24 @@ export class SquishyGameEngine {
     nextBody.kneadProgress = prevKnead;
     nextBody.squishEnergy = prevEnergy;
     this.softbody = nextBody;
+
+    // Rescale local-space shell plates to match updated hero radii
+    if (this.shellPlates.length > 0 && (scaleRatioX !== 1 || scaleRatioY !== 1)) {
+      const avgScale = (scaleRatioX + scaleRatioY) * 0.5;
+      for (let i = 0; i < this.shellPlates.length; i++) {
+        const p = this.shellPlates[i];
+        for (let k = 0; k < p.points.length; k++) {
+          p.points[k].x *= scaleRatioX;
+          p.points[k].y *= scaleRatioY;
+        }
+        p.centroid.x *= scaleRatioX;
+        p.centroid.y *= scaleRatioY;
+        p.shiftX *= scaleRatioX;
+        p.shiftY *= scaleRatioY;
+        p.radius *= avgScale;
+        p.area *= scaleRatioX * scaleRatioY;
+      }
+    }
 
     // Rescale local-space shell cracks to match updated hero radii
     if (this.cracks.length > 0 && (scaleRatioX !== 1 || scaleRatioY !== 1)) {
@@ -570,6 +605,11 @@ export class SquishyGameEngine {
   public toggleZen(): boolean {
     this.zenMode = !this.zenMode;
     return this.zenMode;
+  }
+
+  public toggleTheme(): StudioTheme {
+    this.studioTheme = this.studioTheme === 'slate' ? 'cream' : 'slate';
+    return this.studioTheme;
   }
 
   public selectTraySlot(index: number): void {
@@ -894,7 +934,7 @@ export class SquishyGameEngine {
       this.pointerStartedOnSquishy = true;
     }
 
-    // Stage 2: Drag-slicing across an intact/cracking shell accelerates crack pressure!
+    // Stage 2: Drag-slicing across an intact/cracking shell peels off real Voronoi chunks right along finger!
     if (
       this.pointerStartedOnSquishy &&
       (this.phase === 'intact' || this.phase === 'cracking') &&
@@ -905,10 +945,17 @@ export class SquishyGameEngine {
         const layer = this.getActiveLayer();
         const sliceBoost = clamp(stepDist / 260, 0, 0.14) / Math.max(0.6, layer.crackThreshold);
         this.pressPressure = Math.min(1.05, this.pressPressure + sliceBoost);
+        this.dragChipAccum += stepDist;
         if (this.phase === 'intact' && this.pressPressure >= 0.1) {
           this.phase = 'cracking';
         }
-        this.evaluatePressureProgression(x, y, 0.016);
+        if (this.dragChipAccum >= 30 && this.chipCooldown <= 0) {
+          this.dragChipAccum = 0;
+          this.chipShellAt(x, y, 2);
+        }
+        if (this.phase === 'intact' || this.phase === 'cracking') {
+          this.evaluatePressureProgression(x, y, 0.016);
+        }
       }
     }
 
@@ -957,6 +1004,7 @@ export class SquishyGameEngine {
     this.pointerStartedOnSquishy = false;
     this.pointerConsumedByEntity = false;
     this.shatteredDuringCurrentPress = false;
+    this.dragChipAccum = 0;
     this.pointerVelX = 0;
     this.pointerVelY = 0;
 
@@ -964,7 +1012,9 @@ export class SquishyGameEngine {
       return;
     }
 
-    // Stage 1: Quick tap (< 180ms & < 14px travel) executes tactile Knock!
+    // Quick tap (< 180ms & < 14px travel):
+    // - On an untouched shell (brokenShellRatio === 0): tactile hollow Knock!
+    // - Once any chunk has already cracked off: tapping any spot chips off another 2 real shell plates right there!
     if (
       wasOnSquishy &&
       !didShatter &&
@@ -972,7 +1022,11 @@ export class SquishyGameEngine {
       holdTime < 0.18 &&
       maxTravel < 14
     ) {
-      this.performKnock(upX, upY);
+      if (this.brokenShellRatio > 0.001 && this.layerCooldown <= 0) {
+        this.chipShellAt(upX, upY, 2);
+      } else {
+        this.performKnock(upX, upY);
+      }
     }
   }
 
@@ -1017,6 +1071,9 @@ export class SquishyGameEngine {
     if (this.layerCooldown > 0) {
       this.layerCooldown = Math.max(0, this.layerCooldown - dt);
     }
+    if (this.chipCooldown > 0) {
+      this.chipCooldown = Math.max(0, this.chipCooldown - dt);
+    }
     if (this.blushTimer > 0) {
       this.blushTimer = Math.max(0, this.blushTimer - dt);
       if (this.blushTimer === 0 && this.faceMood === 'blush') {
@@ -1045,8 +1102,14 @@ export class SquishyGameEngine {
       this.shakeY = 0;
     }
 
-    // Auto-launch Fever Rush smoothly after 0.6s celebration when gauge hits 100%
-    if (this.feverAutoLaunchTimer > 0 && !this.feverActive) {
+    // Auto-launch Fever Rush smoothly after 0.6s celebration when gauge hits 100%,
+    // without interrupting an active squeeze or mid-peel multi-layer squishy!
+    if (
+      this.feverAutoLaunchTimer > 0 &&
+      !this.feverActive &&
+      this.phase !== 'cracking' &&
+      !this.pointerDown
+    ) {
       this.feverAutoLaunchTimer -= dt;
       if (this.feverAutoLaunchTimer <= 0) {
         this.feverAutoLaunchTimer = 0;
@@ -1287,6 +1350,9 @@ export class SquishyGameEngine {
       hitstopActive: this.hitstopTimer > 0,
       softbody: this.softbody,
       cracks: this.cracks,
+      shellPlates: this.shellPlates,
+      brokenShellRatio: clamp(this.brokenShellRatio, 0, 1),
+      marbleMix: clamp(this.marbleMix, 0, 1),
       shards: this.shards,
       gooSplats: this.gooSplats,
       particles: this.particles,
@@ -1303,6 +1369,7 @@ export class SquishyGameEngine {
       fakeCrack: { ...this.fakeCrack },
       blackHolePulse: this.blackHolePulse,
       faceMood: this.faceMood,
+      studioTheme: this.studioTheme,
       elapsedMs: this.elapsedMs,
     };
   }
@@ -1318,6 +1385,7 @@ export class SquishyGameEngine {
 
     return {
       mode: this.mode,
+      studioTheme: this.studioTheme,
       zenMode: this.zenMode,
       muted: this.audio.isMuted(),
       danmakuEnabled: this.danmakuEnabled,
@@ -1331,6 +1399,7 @@ export class SquishyGameEngine {
       activeLayerIndex: this.activeLayerIndex,
       totalLayers: this.activeDef.layers.length,
       pressPressure: clamp(this.pressPressure, 0, 1),
+      brokenPercent: Math.round(clamp(this.brokenShellRatio, 0, 1) * 100),
       knockPrimeCount: this.knockPrimeCount,
       lastCrispness: this.lastCrispness,
       currentRating: this.currentRating,
@@ -1348,6 +1417,196 @@ export class SquishyGameEngine {
   // ---------------------------------------------------------------------------
   // Internal Stage 1 / 2 / 3 Mechanics
   // ---------------------------------------------------------------------------
+
+  private initShellPlatesForActiveLayer(): void {
+    const layer = this.getActiveLayer();
+    const isMulti = this.activeDef.layers.length > 1;
+    const plateCount = isMulti ? 15 : 19;
+    this.shellPlates = generateShellPlates(this.rx, this.ry, layer.material, plateCount);
+    this.brokenShellRatio = 0;
+    this.nextChipPressure = 0.22;
+    this.chipCooldown = 0;
+    this.dragChipAccum = 0;
+  }
+
+  private recomputeBrokenShellRatio(): number {
+    if (this.shellPlates.length === 0) {
+      this.brokenShellRatio = 0;
+      return 0;
+    }
+    let totalArea = 0;
+    let brokenArea = 0;
+    for (let i = 0; i < this.shellPlates.length; i++) {
+      const p = this.shellPlates[i];
+      totalArea += p.area;
+      if (p.broken) brokenArea += p.area;
+    }
+    this.brokenShellRatio = totalArea > 0 ? clamp(brokenArea / totalArea, 0, 1) : 0;
+    return this.brokenShellRatio;
+  }
+
+  /**
+   * Breaks off 1–3 real Voronoi shell plates right under `(worldX, worldY)`,
+   * splits neighboring plates outward into an authentic cracked wax mosaic exposing
+   * the vibrant soft core underneath, and launches matching 2.5D textured shards!
+   */
+  private chipShellAt(worldX: number, worldY: number, maxChunks = 2): boolean {
+    if (this.phase !== 'intact' && this.phase !== 'cracking') return false;
+    if (this.shellPlates.length === 0) return false;
+
+    const def = this.activeDef;
+    const layer = this.getActiveLayer();
+    const isFinalLayer = this.activeLayerIndex >= def.layers.length - 1;
+
+    // Indestructible retro phone triggers fake screen crack prank on FIRST crush attempt!
+    if (def.twist === 'fake_screen_crack' && !this.fakeCrackTriggered && isFinalLayer) {
+      return false;
+    }
+
+    const center = this.getActiveCenter();
+    const scaleX = Math.max(0.5, this.wobbleScaleX);
+    const scaleY = Math.max(0.5, this.wobbleScaleY);
+    const localX = (worldX - center.x) / scaleX;
+    const localY = (worldY - center.y) / scaleY;
+    const chipRadius = Math.max(this.rx, this.ry) * 0.42;
+
+    const targets = findPlatesNearPoint(
+      this.shellPlates,
+      localX,
+      localY,
+      chipRadius,
+      maxChunks
+    );
+    if (targets.length === 0) return false;
+
+    // Only apply photorealistic sprite UV on outer layer 0 (inner multi-layers use rich procedural shell)
+    const activeSpriteUrl = this.activeLayerIndex === 0 ? def.spriteUrl : undefined;
+
+    // 1. Detach hit plates into real flying 2.5D textured shards
+    let detachedCount = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const plate = targets[i];
+      if (plate.broken) continue;
+      plate.broken = true;
+      plate.cracked = true;
+      const shard = detachPlateAsShard(
+        plate,
+        { x: worldX, y: worldY },
+        center.x,
+        center.y,
+        scaleX,
+        scaleY,
+        layer,
+        this.nextShardId++,
+        activeSpriteUrl,
+        this.rx,
+        this.ry,
+        0.78 + this.brokenShellRatio * 0.35
+      );
+      this.shards.push(shard);
+      detachedCount++;
+    }
+    if (detachedCount === 0) return false;
+
+    // 2. Push & crack neighboring intact plates outward like real split wax mosaic!
+    const spreadRadius = Math.max(this.rx, this.ry) * 0.85;
+    const subdividedAdditions: ShellPlate[] = [];
+    for (let i = this.shellPlates.length - 1; i >= 0; i--) {
+      const p = this.shellPlates[i];
+      if (p.broken) continue;
+      const dx = p.centroid.x + p.shiftX - localX;
+      const dy = p.centroid.y + p.shiftY - localY;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= spreadRadius) {
+        p.cracked = true;
+        const ux = dist > 1 ? dx / dist : Math.cos(p.id * 1.7);
+        const uy = dist > 1 ? dy / dist : Math.sin(p.id * 1.7);
+        const pushMag = (1 - dist / spreadRadius) * 7.5 + 1.8;
+        p.shiftX = clamp(p.shiftX + ux * pushMag, -this.rx * 0.22, this.rx * 0.22);
+        p.shiftY = clamp(p.shiftY + uy * pushMag, -this.ry * 0.22, this.ry * 0.22);
+        p.shiftAngle = clamp(p.shiftAngle + (this.rng() - 0.5) * 0.14, -0.35, 0.35);
+
+        // Secondary crumbling ("越捏越碎"): occasionally split large cracked neighbor into 2 mosaic bits
+        if (
+          (p.subLevel ?? 0) === 0 &&
+          p.area > 420 &&
+          dist < spreadRadius * 0.58 &&
+          subdividedAdditions.length < 2 &&
+          this.shellPlates.length < 34
+        ) {
+          const split = subdividePlate(p, this.nextPlateId);
+          if (split.length >= 2) {
+            this.nextPlateId += split.length;
+            this.shellPlates.splice(i, 1);
+            subdividedAdditions.push(...split);
+          }
+        }
+      }
+    }
+    if (subdividedAdditions.length > 0) {
+      this.shellPlates.push(...subdividedAdditions);
+    }
+
+    // 3. Radiate jagged hairline cracks from exact pinch point
+    const newSegs = generateCrackBranch(
+      { x: localX, y: localY },
+      this.rx,
+      this.ry,
+      this.layerCrackBranches,
+      this.activeLayerIndex
+    );
+    this.cracks.push(...newSegs);
+    this.layerCrackBranches += 1;
+
+    // 4. Squish the exposed softbody core right underneath the broken hole + tiny ooze particles
+    applyPressForce(this.softbody, worldX, worldY, 0.88, 0.042);
+    this.phase = 'cracking';
+    this.chipCooldown = 0.09;
+    this.wobbleScaleX = 1.09;
+    this.wobbleScaleY = 0.91;
+    this.addShake(4.2);
+    this.vibrate(14);
+
+    const ratio = this.recomputeBrokenShellRatio();
+    this.marbleMix = clamp(this.marbleMix + 0.07, 0, 1);
+
+    // Crisp piece-by-piece ASMR crack sound!
+    this.audio.playPartialCrack(layer.material, ratio, this.activeLayerIndex);
+
+    // Tiny appetizing core-color speckles & ooze bead right where the crust snapped off
+    this.spawnMicroSparkles(
+      worldX,
+      worldY,
+      [layer.highlightColor, def.core.color, def.core.gooColor, '#FFFFFF'],
+      6
+    );
+
+    const chipCallouts = ['咔嚓!', '啪嚓!', '嘎嘣!', '脆裂!'];
+    const callout = chipCallouts[this.layerCrackBranches % chipCallouts.length];
+    this.spawnCallout(worldX, worldY - 22, callout, def.core.color, 0.94);
+
+    this.score += 35;
+    this.addFeverGauge(1.2);
+
+    // Runaway Bear panics & escapes with its real chipped bite!
+    if (
+      def.twist === 'runaway_bear' &&
+      !this.runawayBearTriggered &&
+      this.activeLayerIndex === 0 &&
+      ratio >= 0.14
+    ) {
+      this.triggerRunawayBear();
+      return true;
+    }
+
+    // Auto-trigger Grand Shatter once enough of the crispy shell has been peeled away!
+    const shatterThreshold = def.layers.length > 1 ? 0.54 : 0.62;
+    if (ratio >= shatterThreshold) {
+      this.handlePressureBreakthrough(worldX, worldY);
+    }
+
+    return true;
+  }
 
   private performKnock(tapX: number, tapY: number): void {
     const layer = this.getActiveLayer();
@@ -1377,7 +1636,7 @@ export class SquishyGameEngine {
       radius: 10,
       maxRadius: Math.max(this.rx, this.ry) * 0.95,
       alpha: 0.92,
-      color: layer.highlightColor || '#FFD166',
+      color: layer.highlightColor || '#E5C48B',
     });
 
     this.audio.playKnock(layer.material, this.knockPrimeCount, isTwist);
@@ -1394,16 +1653,16 @@ export class SquishyGameEngine {
       this.audio.playAlarmRing();
       this.alarmRingTimer = 0.45;
       this.addShake(6.5);
-      this.spawnCallout(tapX, tapY - 26, '⏰ 叮铃铃!! 好吵!', '#FF4D6D', 1.08);
+      this.spawnCallout(tapX, tapY - 26, '⏰ 叮铃铃!! 好吵!', '#D95370', 1.04);
     } else if (this.activeDef.twist === 'runaway_bear' && this.knockPrimeCount === 2) {
       this.wobbleVx += (this.rng() < 0.5 ? -1 : 1) * 165;
-      this.spawnCallout(tapX, tapY - 26, '🐻 咦? 它动了一下!', '#FF8A00', 1.04);
+      this.spawnCallout(tapX, tapY - 26, '咦? 它动了一下!', '#C98A3A', 1.0);
     } else {
       const label =
         this.knockPrimeCount === 1
           ? '哒哒! +脆度'
           : MATERIAL_KNOCK_CALLOUT[layer.material];
-      this.spawnCallout(tapX, tapY - 24, label, '#FF5D9E', 0.96);
+      this.spawnCallout(tapX, tapY - 24, label, '#C86D82', 0.94);
     }
 
     // 2nd knock of a twist squishy reveals its subtle knockHint clue in danmaku!
@@ -1452,6 +1711,20 @@ export class SquishyGameEngine {
       this.spawnMicroSparkles(ptrX, ptrY, [layer.highlightColor, layer.color, '#FFFFFF'], 3);
     }
 
+    // Progressive piece-by-piece Voronoi shell flaking right under your thumb as you press!
+    if (
+      this.pressPressure >= this.nextChipPressure &&
+      this.nextChipPressure < 0.96 &&
+      this.chipCooldown <= 0
+    ) {
+      this.nextChipPressure += 0.22;
+      const chipped = this.chipShellAt(ptrX, ptrY, 2);
+      // If chipping triggered runaway bear or grand shatter, stop further progression this frame
+      if (chipped && (this.phase === 'shattered' || this.runawayBear.active || this.layerCooldown > 0)) {
+        return;
+      }
+    }
+
     // Special Twist: Runaway Bear sprouts legs and scoots away at 0.55 pressure!
     if (
       this.activeDef.twist === 'runaway_bear' &&
@@ -1495,8 +1768,103 @@ export class SquishyGameEngine {
     this.vibrate([15, 20, 15]);
 
     const center = this.getActiveCenter();
-    this.spawnCallout(center.x, center.y - this.ry - 14, '🐻 休想捏我!', '#FF7A00', 1.15);
+    this.spawnCallout(center.x, center.y - this.ry - 14, '🐻 休想捏我!', '#D47B1B', 1.12);
     this.emitDanmakuForTwist('runaway_bear');
+  }
+
+  private launchRemainingPlatesAsShards(
+    impactX: number,
+    impactY: number,
+    center: Point2D,
+    layer: ShellLayerSpec,
+    minShards: number
+  ): void {
+    const activeSpriteUrl = this.activeLayerIndex === 0 ? this.activeDef.spriteUrl : undefined;
+    const scaleX = Math.max(0.5, this.wobbleScaleX);
+    const scaleY = Math.max(0.5, this.wobbleScaleY);
+    let launched = 0;
+
+    // Collect remaining unbroken plates; subdivide larger ones first if we need extra crumbs
+    // so every detached shard inherits an authentic pixel-exact piece of the photorealistic crust!
+    const remaining: ShellPlate[] = [];
+    for (let i = 0; i < this.shellPlates.length; i++) {
+      const plate = this.shellPlates[i];
+      if (!plate.broken) {
+        plate.broken = true;
+        remaining.push(plate);
+      }
+    }
+
+    if (activeSpriteUrl && remaining.length > 0 && remaining.length < minShards) {
+      const expanded: ShellPlate[] = [];
+      for (let i = 0; i < remaining.length; i++) {
+        const plate = remaining[i];
+        if (expanded.length + (remaining.length - i) < minShards && plate.area > 340) {
+          const split = subdividePlate(plate, this.nextPlateId);
+          if (split.length >= 2) {
+            this.nextPlateId += split.length;
+            expanded.push(...split);
+            continue;
+          }
+        }
+        expanded.push(plate);
+      }
+      remaining.length = 0;
+      remaining.push(...expanded);
+    }
+
+    for (let i = 0; i < remaining.length; i++) {
+      const plate = remaining[i];
+      const shard = detachPlateAsShard(
+        plate,
+        { x: impactX, y: impactY },
+        center.x,
+        center.y,
+        scaleX,
+        scaleY,
+        layer,
+        this.nextShardId++,
+        activeSpriteUrl,
+        this.rx,
+        this.ry,
+        1.12
+      );
+      this.shards.push(shard);
+      launched++;
+    }
+
+    // Top up fine crumbs if almost all plates were already chipped, keeping real crust sprite UVs!
+    const deficit = Math.max(0, minShards - launched);
+    if (deficit > 0) {
+      const extra = generateShatterShards(
+        { x: impactX, y: impactY },
+        center.x,
+        center.y,
+        this.rx * 0.68,
+        this.ry * 0.68,
+        layer,
+        Math.max(4, deficit),
+        this.nextShardId
+      );
+      if (activeSpriteUrl) {
+        for (let i = 0; i < extra.length; i++) {
+          const s = extra[i];
+          const a = (i / Math.max(1, extra.length)) * Math.PI * 2 + this.rng() * 0.5;
+          const rad = 0.22 + this.rng() * 0.36;
+          s.spriteUrl = activeSpriteUrl;
+          s.sourceCentroid = {
+            x: Math.cos(a) * this.rx * rad,
+            y: Math.sin(a) * this.ry * rad,
+          };
+          s.sourceRx = this.rx;
+          s.sourceRy = this.ry;
+          s.scale = clamp(s.scale * 0.78, 0.55, 0.88);
+        }
+      }
+      this.nextShardId += extra.length + 1;
+      this.shards.push(...extra);
+    }
+    this.brokenShellRatio = 1;
   }
 
   private handlePressureBreakthrough(impactX: number, impactY: number): void {
@@ -1528,6 +1896,7 @@ export class SquishyGameEngine {
       this.audio.playFakeGlassCrack();
       this.pressPressure = 0.35;
       this.nextCrackPressureThreshold = 0.5;
+      this.nextChipPressure = 0.48;
       this.cancelActivePointer();
       this.hitstopTimer = 0.045;
       this.addShake(16);
@@ -1539,8 +1908,8 @@ export class SquishyGameEngine {
         this.cx,
         Math.max(this.stageTop + 42, this.cy - this.ry - 24),
         '⚠ 手指微微发麻! 再加把劲!',
-        '#FF2E7E',
-        1.14
+        '#C85A74',
+        1.12
       );
       this.emitDanmakuForTwist('fake_screen_crack');
       return;
@@ -1550,18 +1919,7 @@ export class SquishyGameEngine {
     if (!isFinalLayer) {
       const center = this.getActiveCenter();
       const intensity = clamp(0.68 + this.knockPrimeCount * 0.06, 0.68, 1);
-      const outerShards = generateShatterShards(
-        { x: impactX, y: impactY },
-        center.x,
-        center.y,
-        this.rx,
-        this.ry,
-        layer,
-        18,
-        this.nextShardId
-      );
-      this.nextShardId += outerShards.length + 1;
-      this.shards.push(...outerShards);
+      this.launchRemainingPlatesAsShards(impactX, impactY, center, layer, 12);
 
       this.audio.playShatter(layer.material, intensity, this.activeLayerIndex);
       this.hitstopTimer = 0.028;
@@ -1574,12 +1932,13 @@ export class SquishyGameEngine {
         14
       );
 
-      // Advance nested shell layer
+      // Advance nested shell layer & generate fresh Voronoi plates for the next shell
       this.activeLayerIndex += 1;
       this.pressPressure = 0;
       this.layerCrackBranches = 0;
       this.nextCrackPressureThreshold = 0.16;
       this.cracks = [];
+      this.initShellPlatesForActiveLayer();
       this.phase = 'cracking';
       this.layerCooldown = 0.1;
       this.wobbleScaleX = 1.2;
@@ -1594,8 +1953,8 @@ export class SquishyGameEngine {
         center.x,
         center.y - this.ry * 0.85,
         `第 ${this.activeLayerIndex}/${def.layers.length} 层咔嚓!`,
-        layer.rimColor || '#FF5D9E',
-        1.12
+        layer.rimColor || '#C86D82',
+        1.1
       );
 
       if (def.twist === 'matryoshka' && this.activeLayerIndex >= 2) {
@@ -1632,26 +1991,15 @@ export class SquishyGameEngine {
       this.spawnMicroSparkles(
         center.x,
         center.y,
-        ['#5CE1E6', '#FF66C4', '#FFE659', '#9B6BFF', '#80ED99'],
+        ['#7DD4D8', '#C9A86A', '#E8D5B5', '#FFFFFF'],
         26
       );
     }
 
     const intensity = clamp(0.75 + this.knockPrimeCount * 0.05, 0.75, 1);
 
-    // 1. Voronoi shell shard explosion
-    const burstShards = generateShatterShards(
-      { x: impactX, y: impactY },
-      center.x,
-      center.y,
-      this.rx,
-      this.ry,
-      layer,
-      24,
-      this.nextShardId
-    );
-    this.nextShardId += burstShards.length + 1;
-    this.shards.push(...burstShards);
+    // 1. Launch all remaining unbroken Voronoi plates (preserving photorealistic sprite UVs!)
+    this.launchRemainingPlatesAsShards(impactX, impactY, center, layer, 16);
 
     // 2. Persistent glossy jam/cream/syrup splats on the studio mat
     const newSplats = createGooSplats(
@@ -1881,6 +2229,7 @@ export class SquishyGameEngine {
 
   private onKneadMotion(x: number, y: number, intensity: number): void {
     this.audio.playSnowCrunch(intensity, this.getOuterMaterial());
+    this.marbleMix = clamp(this.marbleMix + intensity * 0.065, 0, 1);
 
     this.kneadScoreAccum += intensity * 14;
     if (this.kneadScoreAccum >= 1) {
@@ -2349,16 +2698,16 @@ export class SquishyGameEngine {
     this.cx = this.width * 0.5;
     this.cy = this.stageTop + (this.stageBottom - this.stageTop) * 0.49;
 
-    const availW = Math.max(120, this.width - 44);
-    const availH = Math.max(120, this.stageBottom - this.stageTop - 32);
-    const baseR = clamp(Math.min(availW * 0.33, availH * 0.36), 58, 146);
+    const availW = Math.max(120, this.width - 40);
+    const availH = Math.max(120, this.stageBottom - this.stageTop - 24);
+    const baseR = clamp(Math.min(availW * 0.37, availH * 0.40), 66, 168);
 
-    const ar = clamp(this.activeDef?.aspectRatio ?? 1.1, 0.65, 1.75);
+    const ar = clamp(this.activeDef?.aspectRatio ?? 1.0, 0.65, 1.75);
     let rx = baseR * Math.sqrt(ar);
     let ry = baseR / Math.sqrt(ar);
 
-    const maxRx = availW * 0.44;
-    const maxRy = availH * 0.43;
+    const maxRx = availW * 0.46;
+    const maxRy = availH * 0.45;
     const fitScale = Math.min(1, maxRx / Math.max(1, rx), maxRy / Math.max(1, ry));
     rx *= fitScale;
     ry *= fitScale;
@@ -2427,6 +2776,8 @@ export class SquishyGameEngine {
     this.cancelActivePointer();
     this.recomputeLayout();
     this.softbody = createSoftbody(this.cx, this.cy, this.rx, this.ry, 24);
+    this.marbleMix = 0;
+    this.initShellPlatesForActiveLayer();
 
     // Let transient helium bubbles from a previous box drift away, and gently shoo
     // any wandering ducklings off the center landing zone so the new dessert shines clearly.
@@ -2474,10 +2825,10 @@ export class SquishyGameEngine {
   private buildInitialTray(): SquishyDef[] {
     const unlockedIds = Object.keys(this.collectionRecords);
     const rolled = rollBlindBoxPack(TRAY_SIZE, [], unlockedIds, this.rng);
-    const butter = getSquishyById('butter_stick') ?? SQUISHY_CATALOG[0];
+    const hero = getSquishyById('blueberry_mousse') ?? SQUISHY_CATALOG[0];
 
-    const tray: SquishyDef[] = [butter];
-    const seen = new Set<string>([butter.id]);
+    const tray: SquishyDef[] = [hero];
+    const seen = new Set<string>([hero.id]);
     for (const item of rolled) {
       if (!seen.has(item.id) && tray.length < TRAY_SIZE) {
         tray.push(item);
@@ -2557,11 +2908,11 @@ export class SquishyGameEngine {
   }
 
   private computeStampPosition(): Point2D {
-    const x = clamp(this.width - Math.min(118, this.width * 0.21), 86, this.width - 78);
+    const x = clamp(this.width - Math.min(126, this.width * 0.2), 90, this.width - 82);
     const y = clamp(
-      this.stageTop + 56,
-      108,
-      Math.max(120, this.cy - this.ry * 0.35)
+      this.stageTop + 116,
+      154,
+      Math.max(170, this.cy - this.ry * 0.18)
     );
     return { x, y };
   }
@@ -2623,37 +2974,43 @@ export class SquishyGameEngine {
 
   private buildHintText(): string {
     if (this.feverActive) {
-      return '⚡ 狂欢扫荡中！疯狂划屏捏爆彩虹脆糖！';
+      return '⚡ 狂欢扫荡中 · 划屏连爆彩虹脆糖';
     }
     if (this.squeegee.active) {
-      return '🧹 硅胶刮板正在清理大理石桌垫...';
+      return '正在清扫台面碎壳...';
     }
     if (this.fakeCrack.active) {
-      return '📱 哈哈骗你的！再按一次直接捏爆它！';
+      return '骗你的！再按住继续把它彻底捏碎';
     }
     if (this.runawayBear.active) {
-      return '🐻 蜂蜜小熊逃跑啦！快追上去按住它！';
+      return '蜂蜜小熊开溜了！追上去按住捏脆它';
     }
     if (this.phase === 'intact') {
       if (this.knockPrimeCount === 0) {
-        return '👆 轻点敲壳验脆 · 长按或划动蓄力捏爆';
+        return '轻点敲壳听脆声 · 按压或划动把脆皮一片片捏碎';
       }
-      return `✨ 脆度预热 +${this.knockPrimeCount}！继续轻敲或长按捏爆它！`;
+      return `脆度预热 +${this.knockPrimeCount} · 按压或划动剥开外层脆皮`;
     }
     if (this.phase === 'cracking') {
+      const brokenPct = Math.round(clamp(this.brokenShellRatio, 0, 1) * 100);
       const remaining = this.activeDef.layers.length - this.activeLayerIndex;
       if (this.activeDef.layers.length > 1) {
-        return `🔥 还剩 ${remaining} 层脆壳！继续长按连环咔嚓！`;
+        return brokenPct > 0
+          ? `已碎 ${brokenPct}% · 还剩 ${remaining} 层脆壳，继续戳/划剥碎！`
+          : `还剩 ${remaining} 层脆壳 · 继续按压或划动连环咔嚓`;
       }
-      return '💥 裂纹蔓延中！按住不放一指捏爆！';
+      if (brokenPct > 0) {
+        return `已碎 ${brokenPct}% · 继续戳或划开剩余脆皮，越捏越碎！`;
+      }
+      return '裂纹蔓延中 · 继续按压或划动崩开第一块脆壳';
     }
     if (this.ducklings.length > 0) {
-      return '🦆 戳戳出逃小鸭子，揉捏听踩雪声，或盖章换下一盒！';
+      return '戳戳出逃小鸭 · 揉捏混色踩雪声，或盖章换下一颗';
     }
     if (this.particles.some((p) => p.poppable)) {
-      return '🫧 快戳爆飘起来的彩虹泡泡！也可以揉捏或盖章换新！';
+      return '戳爆飘浮泡泡 · 揉捏混色听踩雪声，或盖章换新';
     }
-    return '✨ 滑动揉捏听踩雪声，盖下你的评级章或换下一盒！';
+    return '继续揉捏听踩雪声与混色拉丝 · 盖章评级或换下一颗';
   }
 
   private emitDanmaku(trigger: Parameters<DanmakuDirector['emit']>[0]): void {

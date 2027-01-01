@@ -75,6 +75,7 @@ interface MockAudioBuffer {
 interface MockAudioContextHarness {
   context: AudioContext;
   state: AudioContextState;
+  setState: (next: AudioContextState) => void;
   setCurrentTime: (t: number) => void;
   oscillators: MockOscillatorNode[];
   bufferSources: MockBufferSourceNode[];
@@ -286,6 +287,9 @@ function createMockAudioContext(options?: {
     get state() {
       return state;
     },
+    setState(next: AudioContextState) {
+      state = next;
+    },
     setCurrentTime(t: number) {
       currentTime = t;
     },
@@ -389,9 +393,12 @@ describe('AsmrAudioEngine', () => {
     expect(mock.compressors.length).toBe(1);
     expect(mock.gains.length).toBe(2); // inputBus + masterGain
 
-    // Cached procedural noise buffers: white, pink, crackle, click
-    expect(mock.buffers.length).toBe(4);
-    for (const buf of mock.buffers) {
+    // Cached procedural noise buffers (white, pink, crackle, click) + 1-sample silent hardware kick buffer
+    const noiseBuffers = mock.buffers.filter((b) => b.length > 1);
+    const kickBuffers = mock.buffers.filter((b) => b.length === 1);
+    expect(noiseBuffers.length).toBe(4);
+    expect(kickBuffers.length).toBe(1);
+    for (const buf of noiseBuffers) {
       const data = buf.getChannelData(0);
       let energy = 0;
       for (let i = 0; i < Math.min(data.length, 512); i++) {
@@ -400,10 +407,10 @@ describe('AsmrAudioEngine', () => {
       expect(energy).toBeGreaterThan(0);
     }
 
-    // Calling unlock() repeatedly does not rebuild master chain or duplicate buffers
+    // Calling unlock() repeatedly does not rebuild master chain or duplicate noise buffers
     expect(engine.unlock()).toBe(true);
     expect(factory).toHaveBeenCalledTimes(1);
-    expect(mock.buffers.length).toBe(4);
+    expect(mock.buffers.filter((b) => b.length > 1).length).toBe(4);
     expect(mock.compressors.length).toBe(1);
   });
 
@@ -779,5 +786,53 @@ describe('AsmrAudioEngine', () => {
     engine.playShatter('wax', 1.0);
     engine.playSnowCrunch(1.0, 'wax');
     expect(mock.oscillators.length + mock.bufferSources.length).toBe(before);
+  });
+
+  it('declares playback audioSession, resumes iOS interrupted contexts, and handles visibility transitions', () => {
+    const mock = createMockAudioContext({ initialState: 'interrupted' as AudioContextState });
+    const originalNav = globalThis.navigator;
+    const fakeSession = { type: 'ambient' };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { audioSession: fakeSession },
+    });
+
+    try {
+      const engine = new AsmrAudioEngine({
+        createContext: () => mock.context,
+        random: () => 0.5,
+      });
+
+      expect(engine.unlock()).toBe(true);
+      expect(fakeSession.type).toBe('playback');
+      expect(mock.resumeMock).toHaveBeenCalledTimes(1);
+
+      // Simulate iOS returning to foreground after lock-screen interruption
+      mock.setState('interrupted' as AudioContextState);
+      engine.handleVisibilityChange(true);
+      engine.handleVisibilityChange(false);
+      expect(mock.resumeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: originalNav,
+      });
+    }
+  });
+
+  it('plays multi-flake stereo partial cracks across all 6 materials', () => {
+    const mock = createMockAudioContext({ initialState: 'running' });
+    const engine = new AsmrAudioEngine({
+      context: mock.context,
+      random: createDeterministicRng(99),
+    });
+
+    for (const mat of ALL_MATERIALS) {
+      const srcBefore = mock.bufferSources.length;
+      const oscBefore = mock.oscillators.length;
+      engine.playPartialCrack(mat, 0.35, 0);
+      expect(mock.bufferSources.length - srcBefore).toBeGreaterThanOrEqual(3);
+      expect(mock.oscillators.length - oscBefore).toBeGreaterThanOrEqual(1);
+    }
   });
 });

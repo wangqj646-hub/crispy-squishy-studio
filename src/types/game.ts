@@ -120,7 +120,15 @@ export interface SquishyDef {
   revealLine: string;
   description: string;
   isCustom?: boolean;
+  /** Optional transparent photorealistic studio macro sprite (e.g. ./assets/squishies/apple.webp) */
+  spriteUrl?: string;
+  /** Optional translucent artisanal bakery wrap sheen (Video 2 aesthetic) */
+  pouchStyle?: 'none' | 'frosted' | 'cellophane';
+  /** Optional minimalist boutique bakery sticker label on wrapped squishies */
+  badgeText?: string;
 }
+
+export type StudioTheme = 'slate' | 'cream';
 
 export interface Point2D {
   x: number;
@@ -135,6 +143,34 @@ export interface CrackSegment {
   width: number;
   alpha: number;
   layerIndex: number;
+}
+
+/**
+ * A single real Voronoi shell plate on the active crispy shell layer.
+ * Plates crack, shift apart under finger pressure to expose the contrasting core,
+ * and detach piece-by-piece into flying 2.5D ShardPolygons right where you pinch!
+ */
+export interface ShellPlate {
+  id: number;
+  /** Convex polygon vertices in local squishy coordinates centered at (0, 0) */
+  points: Point2D[];
+  /** Local polygon centroid centered at (0, 0) */
+  centroid: Point2D;
+  /** Polygon area in local px^2 */
+  area: number;
+  /** Bounding radius from centroid */
+  radius: number;
+  /** True once hairline fracture stress reaches this plate */
+  cracked: boolean;
+  /** True once chipped off from the shell surface */
+  broken: boolean;
+  /** Outward mosaic separation offset as neighboring plates split open */
+  shiftX: number;
+  shiftY: number;
+  /** Subtle plate tilt angle (radians) as crust shifts over soft core */
+  shiftAngle: number;
+  /** Optional subdivision depth (0 = original plate, 1 = sub-crumbled tile) */
+  subLevel?: number;
 }
 
 export interface ShardPolygon {
@@ -155,6 +191,11 @@ export interface ShardPolygon {
   scale: number;
   settled: boolean;
   alpha: number;
+  /** Optional photorealistic texture reference + local UV origin so shards display real crust art */
+  spriteUrl?: string;
+  sourceCentroid?: Point2D;
+  sourceRx?: number;
+  sourceRy?: number;
 }
 
 export interface GooSplat {
@@ -340,6 +381,9 @@ export interface RenderSceneSnapshot {
   hitstopActive: boolean;
   softbody: SoftbodyState;
   cracks: CrackSegment[];
+  shellPlates: ShellPlate[];
+  brokenShellRatio: number;
+  marbleMix: number;
   shards: ShardPolygon[];
   gooSplats: GooSplat[];
   particles: SparkleParticle[];
@@ -356,5 +400,6 @@ export interface RenderSceneSnapshot {
   fakeCrack: FakeCrackOverlay;
   blackHolePulse: number;
   faceMood: FaceMood;
+  studioTheme: StudioTheme;
   elapsedMs: number;
 }

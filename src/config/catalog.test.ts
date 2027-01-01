@@ -158,7 +158,7 @@ describe('squishyCatalog', () => {
     ]);
 
     const marshmallow = getSquishyById('marshmallow');
-    expect(marshmallow?.layers.map((l) => l.material)).toEqual(['sugar', 'wax']);
+    expect(marshmallow?.layers.map((l) => l.material)).toEqual(['wax', 'wax']);
 
     const matryoshka = getSquishyById('matryoshka');
     expect(matryoshka?.layers.map((l) => l.material)).toEqual([
@@ -178,6 +178,8 @@ describe('squishyCatalog', () => {
       expect(item.knockHint.trim().length).toBeGreaterThan(0);
       expect(item.revealLine.trim().length).toBeGreaterThan(0);
       expect(item.description.trim().length).toBeGreaterThan(0);
+      expect(item.kawaiiFace).toBe(false);
+      expect(item.spriteUrl).toMatch(/^\.\/assets\/squishies\/.+\.webp$/);
       expect(item.aspectRatio).toBeGreaterThan(0.5);
       expect(item.aspectRatio).toBeLessThan(2.0);
       expect(item.layers.length).toBeGreaterThanOrEqual(1);
@@ -237,10 +239,10 @@ describe('squishyCatalog', () => {
     expect(pack).toHaveLength(5);
     const ids = pack.map((s) => s.id);
     expect(new Set(ids).size).toBe(5);
+    expect(ids).toContain('blueberry_mousse');
+    expect(ids).toContain('marshmallow');
     expect(ids).toContain('butter_stick');
     expect(ids).toContain('apple');
-    expect(ids).toContain('pineapple_bun');
-    expect(ids).toContain('macaron');
 
     const twists = pack.filter((s) => s.category === 'twist');
     expect(twists).toHaveLength(1);
@@ -248,7 +250,7 @@ describe('squishyCatalog', () => {
 
   it('handles subsequent blind-box rolls with uniqueness, twist inclusion, recent avoidance, and edge counts', () => {
     expect(rollBlindBoxPack(0, [], [])).toEqual([]);
-    expect(rollBlindBoxPack(1, [], []).map((s) => s.id)).toEqual(['butter_stick']);
+    expect(rollBlindBoxPack(1, [], []).map((s) => s.id)).toEqual(['blueberry_mousse']);
     expect(rollBlindBoxPack(99, [], [], createSeededRng(7))).toHaveLength(24);
 
     const rng = createSeededRng(2027);

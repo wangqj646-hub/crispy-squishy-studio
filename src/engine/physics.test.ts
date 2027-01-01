@@ -7,9 +7,13 @@ import type {
   ShellMaterial,
 } from '../types/game';
 import {
+  detachPlateAsShard,
+  findPlatesNearPoint,
   generateCrackBranch,
   generateFakeScreenCracks,
   generateShatterShards,
+  generateShellPlates,
+  subdividePlate,
 } from './voronoi';
 import {
   applyImpulsePop,
@@ -194,6 +198,42 @@ describe('voronoi.ts — radial hairline cracks, Voronoi shell shatter & fake sc
       expect(s.width).toBeGreaterThan(0);
       expect(s.alpha).toBeGreaterThan(0);
     }
+  });
+
+  it('generateShellPlates, findPlatesNearPoint, subdividePlate, and detachPlateAsShard support progressive flaking', () => {
+    const plates = generateShellPlates(120, 115, 'wax', 18);
+    expect(plates.length).toBeGreaterThanOrEqual(14);
+    expect(plates.every((p) => !p.broken && !p.cracked && p.points.length >= 3)).toBe(true);
+
+    const near = findPlatesNearPoint(plates, 10, -8, 52, 2);
+    expect(near.length).toBe(2);
+
+    // Subdividing a large plate creates 2 smaller sub-crumbled fragments
+    const largest = [...plates].sort((a, b) => b.area - a.area)[0];
+    const split = subdividePlate(largest, 500);
+    expect(split.length).toBe(2);
+    expect(split.every((p) => p.cracked && p.subLevel === 1 && p.points.length >= 3)).toBe(true);
+
+    // Detaching a plate as a 2.5D shard preserves sprite UV origin and outward velocity
+    const shard = detachPlateAsShard(
+      near[0],
+      { x: 400, y: 300 },
+      400,
+      300,
+      1,
+      1,
+      makeLayer('wax'),
+      77,
+      './assets/squishies/blueberry_mousse.webp',
+      120,
+      115
+    );
+    expect(shard.id).toBe(77);
+    expect(shard.spriteUrl).toBe('./assets/squishies/blueberry_mousse.webp');
+    expect(shard.sourceCentroid).toEqual(near[0].centroid);
+    expect(shard.sourceRx).toBe(120);
+    expect(shard.sourceRy).toBe(115);
+    expect(Math.hypot(shard.vx, shard.vy)).toBeGreaterThan(50);
   });
 });
 

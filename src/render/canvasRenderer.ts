@@ -12,10 +12,13 @@ import type {
   RunawayBearState,
   ShardPolygon,
   ShellLayerSpec,
+  ShellPlate,
   SoftbodyState,
   SparkleParticle,
   SqueegeeState,
+  SquishyDef,
   StampImprint,
+  StudioTheme,
 } from '../types/game';
 import {
   drawKawaiiFace,
@@ -26,6 +29,9 @@ import {
   traceDessertPath,
   withAlpha,
 } from './dessertShapes';
+import { getSquishySpriteBundle, type SpriteBundle } from './spriteCache';
+
+const SPRITE_DRAW_SCALE = 1.06;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -33,6 +39,16 @@ function clamp(v: number, min: number, max: number): number {
 
 function safeNum(v: number, fallback = 0): number {
   return Number.isFinite(v) ? v : fallback;
+}
+
+function createStudioRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 function traceRoundedRect(
@@ -54,6 +70,16 @@ function traceRoundedRect(
   ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
   ctx.lineTo(x, y + rad);
   ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function tracePolygonPoints(ctx: CanvasRenderingContext2D, points: Point2D[]): void {
+  if (points.length < 3) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) {
+    ctx.lineTo(points[i].x, points[i].y);
+  }
   ctx.closePath();
 }
 
@@ -118,7 +144,10 @@ function drawHeart(ctx: CanvasRenderingContext2D, r: number): void {
 }
 
 /**
- * High-gloss 2.5D Boutique ASMR Studio Canvas Renderer for 《爽捏之！多巴胺脆皮盲盒》.
+ * Photorealistic Artisanal ASMR Studio Canvas Renderer for 《爽捏之！多巴胺脆皮盲盒》.
+ * Supports matte dark architectural slate & warm boutique cream stone tabletops,
+ * piece-by-piece Voronoi mosaic shell peeling with real fractured wax cross-sections,
+ * textured 2.5D tumbling shards, and live kneading dough marbling.
  */
 export class CanvasRenderer {
   private canvas: HTMLCanvasElement;
@@ -128,6 +157,7 @@ export class CanvasRenderer {
   private dpr = 1;
   private bgCache: HTMLCanvasElement | null = null;
   private bgCacheKey = '';
+  private coreMaskCanvas: HTMLCanvasElement | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -140,7 +170,7 @@ export class CanvasRenderer {
 
   /**
    * Resizes the backing canvas for crisp Retina/HiDPI rendering and refreshes
-   * the cached boutique marble studio mat background.
+   * the cached studio tabletop background.
    */
   public resize(width: number, height: number, dpr: number): void {
     const safeW = Math.max(1, Math.round(safeNum(width, 800)));
@@ -159,12 +189,12 @@ export class CanvasRenderer {
     if (this.canvas.height !== targetH) {
       this.canvas.height = targetH;
     }
-    this.rebuildBackgroundCache();
+    this.bgCacheKey = '';
   }
 
   /**
-   * Renders one complete 60fps frame of the studio tabletop, dessert shell,
-   * softbody core, physics shards, twists, fever candies, and candy squeegee.
+   * Renders one complete 60fps frame of the studio tabletop, progressive Voronoi
+   * fractured shell, marbled softbody core, textured 2.5D shards, twists, and squeegee.
    */
   public render(scene: RenderSceneSnapshot): void {
     const ctx = this.ctx;
@@ -172,11 +202,12 @@ export class CanvasRenderer {
 
     const w = this.width;
     const h = this.height;
+    const theme: StudioTheme = scene.studioTheme ?? 'slate';
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     // Solid studio edge bleed before camera shake so strong shatters never flash a border seam
-    ctx.fillStyle = '#F7DFE8';
+    ctx.fillStyle = theme === 'cream' ? '#E7E0D5' : '#141519';
     ctx.fillRect(0, 0, w, h);
 
     // Apply micro camera shake on juicy crunches & shatters
@@ -186,12 +217,12 @@ export class CanvasRenderer {
       ctx.translate(sx, sy);
     }
 
-    // 1. Warm creamy-blush marble boutique ASMR desk mat
-    this.drawStudioBackground(ctx, scene);
+    // 1. Matte architectural slate or warm travertine boutique ASMR tabletop
+    this.drawStudioBackground(ctx, scene, theme);
 
-    // 2. Persistent desk mess layer: glossy multi-lobed goo splats + settled shards
-    this.drawGooSplats(ctx, scene.gooSplats);
-    this.drawShards(ctx, scene.shards, true, scene.elapsedMs);
+    // 2. Persistent desk mess layer: glossy multi-lobed goo splats + settled textured shards
+    this.drawGooSplats(ctx, scene.gooSplats, theme);
+    this.drawShards(ctx, scene.shards, true, scene.elapsedMs, theme);
 
     // Compute live squishy anchor (incorporating elastic wobble & runaway bear scurry)
     const bearActive = scene.runawayBear.active;
@@ -212,24 +243,24 @@ export class CanvasRenderer {
       this.drawRunawayBearLegs(ctx, scene.runawayBear, shellCx, shellCy, rx, ry, scene.squishyDef);
     }
 
-    // 5. Softbody jelly core layer (star of kneading/shattered phases; subtle inner cushion otherwise)
+    // 5. Exposed jiggly marbled softbody core when shell has fully shattered / kneading
     if (scene.phase === 'shattered' || scene.phase === 'kneading') {
-      this.drawSoftbodyCore(ctx, scene);
+      this.drawSoftbodyCore(ctx, scene, false, theme);
     }
 
-    // 6. Multi-layer glossy shell with elastic deformation, press indent, and hairline cracks
+    // 6. Photorealistic shell with progressive Voronoi mosaic peeling & exposed filling underneath
     if (scene.phase !== 'shattered' && scene.phase !== 'kneading') {
-      this.drawMultiLayerShell(ctx, scene, shellCx, shellCy, rx, ry);
+      this.drawMultiLayerShell(ctx, scene, shellCx, shellCy, rx, ry, theme);
     }
 
-    // 7. Delicate frosted candy pressure ring when squeezing
+    // 7. Delicate frosted studio pressure ring when squeezing
     if (
       scene.pointerDown &&
       scene.pressPressure > 0.03 &&
       scene.phase !== 'shattered' &&
       scene.phase !== 'kneading'
     ) {
-      this.drawPressureRing(ctx, scene, shellCx, shellCy, rx, ry);
+      this.drawPressureRing(ctx, scene, shellCx, shellCy, rx, ry, theme);
     }
 
     // 8. Scurrying squeaking custard ducklings
@@ -237,10 +268,10 @@ export class CanvasRenderer {
       this.drawDucklings(ctx, scene.ducklings, scene.elapsedMs);
     }
 
-    // 9. Flying 2.5D tumbling wax/sugar/ice shards with thickness bevel & dynamic height shadow
-    this.drawShards(ctx, scene.shards, false, scene.elapsedMs);
+    // 9. Flying 2.5D tumbling textured wax/sugar/ice shards with thickness bevel & height shadow
+    this.drawShards(ctx, scene.shards, false, scene.elapsedMs, theme);
 
-    // 10. Dopamine sparkles, iridescent helium bubbles, spinning coins, sakura petals & fortune slips
+    // 10. Sparkles, iridescent helium bubbles, spinning coins, sakura petals & fortune slips
     if (scene.particles.length > 0) {
       this.drawParticles(ctx, scene.particles, scene.elapsedMs);
     }
@@ -255,45 +286,47 @@ export class CanvasRenderer {
       this.drawKnockRipples(ctx, scene.knockRipples);
     }
 
-    // 13. Tactile Japanese-bakery rubber rating stamp on the mat corner
+    // 13. Tactile artisanal rubber rating seal on the studio corner
     if (scene.stamp) {
-      this.drawStampImprint(ctx, scene.stamp);
+      this.drawStampImprint(ctx, scene.stamp, theme);
     }
 
-    // 14. Juicy pop-in floating callouts
+    // 14. Clean floating studio callouts
     if (scene.callouts.length > 0) {
-      this.drawFloatingCallouts(ctx, scene.callouts);
+      this.drawFloatingCallouts(ctx, scene.callouts, theme);
     }
 
     // 15. Subtle hitstop warm studio flash on dramatic shatter frame
     if (scene.hitstopActive) {
       const flash = ctx.createRadialGradient(shellCx, shellCy, 10, shellCx, shellCy, Math.max(w, h) * 0.65);
-      flash.addColorStop(0, 'rgba(255, 252, 240, 0.24)');
-      flash.addColorStop(0.5, 'rgba(255, 232, 244, 0.08)');
+      flash.addColorStop(0, theme === 'slate' ? 'rgba(255, 248, 232, 0.16)' : 'rgba(255, 252, 244, 0.24)');
+      flash.addColorStop(0.55, 'rgba(255, 240, 230, 0.05)');
       flash.addColorStop(1, 'rgba(255, 255, 255, 0)');
       ctx.fillStyle = flash;
       ctx.fillRect(-20, -20, w + 40, h + 40);
     }
 
-    // 16. Retro candy brick twist: hyper-convincing fake tempered-glass screen crack!
+    // 16. Retro ceramic phone twist: hyper-convincing fake tempered-glass screen crack!
     if (scene.fakeCrack.active && scene.fakeCrack.alpha > 0.01) {
       this.drawFakeScreenCrack(ctx, scene.fakeCrack);
     }
 
-    // 17. Candy silicone squeegee desk-cleaning wipe wave
+    // 17. Frosted silicone studio squeegee desk-cleaning wipe wave
     if (scene.squeegee.active) {
-      this.drawCandySqueegee(ctx, scene.squeegee, scene.elapsedMs);
+      this.drawCandySqueegee(ctx, scene.squeegee, scene.elapsedMs, theme);
     }
 
     ctx.restore();
   }
 
   /**
-   * Builds and caches the static warm creamy-blush marble boutique ASMR desk mat
-   * on an offscreen canvas so per-frame rendering costs a single drawImage.
+   * Builds and caches the static studio tabletop on an offscreen canvas so per-frame
+   * background rendering costs a single GPU blit:
+   * - 'slate': Deep architectural matte charcoal stone with warm overhead softbox (Video 1 look)
+   * - 'cream': Warm boutique ivory micro-cement / travertine patisserie table (Video 2 look)
    */
-  private rebuildBackgroundCache(): void {
-    const key = `${this.width}x${this.height}@${this.dpr}`;
+  private rebuildBackgroundCache(theme: StudioTheme): void {
+    const key = `${this.width}x${this.height}@${this.dpr}:${theme}`;
     if (this.bgCache && this.bgCacheKey === key) return;
     if (typeof document === 'undefined') return;
 
@@ -306,218 +339,194 @@ export class CanvasRenderer {
     const w = this.width;
     const h = this.height;
     bctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const rng = createStudioRng(theme === 'slate' ? 0x51a7e001 : 0xc2ea0002);
 
-    // Outer warm studio tabletop surface (#FFF8F3 -> #FDECF2)
-    const deskGrad = bctx.createRadialGradient(
-      w * 0.42,
-      h * 0.34,
-      Math.min(w, h) * 0.08,
-      w * 0.5,
-      h * 0.5,
-      Math.max(w, h) * 0.85,
-    );
-    deskGrad.addColorStop(0, '#FFF9F5');
-    deskGrad.addColorStop(0.58, '#FDEFF2');
-    deskGrad.addColorStop(1, '#F7DFE8');
-    bctx.fillStyle = deskGrad;
-    bctx.fillRect(0, 0, w, h);
+    if (theme === 'slate') {
+      // Deep architectural charcoal slate stone with warm-neutral overhead studio softbox
+      const baseGrad = bctx.createRadialGradient(
+        w * 0.5,
+        h * 0.44,
+        Math.min(w, h) * 0.04,
+        w * 0.5,
+        h * 0.48,
+        Math.max(w, h) * 0.78,
+      );
+      baseGrad.addColorStop(0, '#32353D');
+      baseGrad.addColorStop(0.36, '#24262C');
+      baseGrad.addColorStop(0.72, '#1A1C21');
+      baseGrad.addColorStop(1, '#121317');
+      bctx.fillStyle = baseGrad;
+      bctx.fillRect(0, 0, w, h);
 
-    // Boutique pastel silicone marble studio mat
-    const padX = Math.max(10, Math.min(26, w * 0.032));
-    const padY = Math.max(10, Math.min(24, h * 0.032));
-    const matW = Math.max(40, w - padX * 2);
-    const matH = Math.max(40, h - padY * 2);
-    const matRad = Math.min(30, Math.min(matW, matH) * 0.075);
-
-    // Soft mat drop shadow
-    bctx.save();
-    bctx.shadowColor = 'rgba(186, 134, 152, 0.16)';
-    bctx.shadowBlur = 22;
-    bctx.shadowOffsetY = 6;
-    traceRoundedRect(bctx, padX, padY, matW, matH, matRad);
-    const matGrad = bctx.createRadialGradient(
-      w * 0.46,
-      h * 0.38,
-      Math.min(matW, matH) * 0.06,
-      w * 0.5,
-      h * 0.52,
-      Math.max(matW, matH) * 0.72,
-    );
-    matGrad.addColorStop(0, '#FFFDFB');
-    matGrad.addColorStop(0.55, '#FFF8F4');
-    matGrad.addColorStop(1, '#FCECF2');
-    bctx.fillStyle = matGrad;
-    bctx.fill();
-    bctx.restore();
-
-    // Clip inside silicone mat for delicate cream-rose marble veins & studio sheen
-    bctx.save();
-    traceRoundedRect(bctx, padX, padY, matW, matH, matRad);
-    bctx.clip();
-
-    // Ultra-delicate organic cream & blush-pearl marble veins
-    const veins: Array<{ pts: Array<[number, number]>; color: string; width: number }> = [
-      {
-        pts: [
-          [-0.04, 0.24],
-          [0.24, 0.18],
-          [0.52, 0.31],
-          [0.82, 0.2],
-          [1.06, 0.28],
-        ],
-        color: 'rgba(232, 206, 198, 0.28)',
-        width: 2.2,
-      },
-      {
-        pts: [
-          [0.12, -0.04],
-          [0.28, 0.26],
-          [0.44, 0.48],
-          [0.64, 0.78],
-          [0.78, 1.05],
-        ],
-        color: 'rgba(240, 206, 218, 0.26)',
-        width: 1.8,
-      },
-      {
-        pts: [
-          [-0.05, 0.74],
-          [0.26, 0.66],
-          [0.58, 0.8],
-          [0.86, 0.68],
-          [1.05, 0.76],
-        ],
-        color: 'rgba(236, 212, 196, 0.24)',
-        width: 2.0,
-      },
-      {
-        pts: [
-          [0.76, -0.04],
-          [0.64, 0.32],
-          [0.72, 0.62],
-          [0.56, 1.04],
-        ],
-        color: 'rgba(244, 214, 224, 0.22)',
-        width: 1.4,
-      },
-    ];
-
-    for (const v of veins) {
-      bctx.strokeStyle = v.color;
-      bctx.lineWidth = v.width;
-      bctx.lineCap = 'round';
-      bctx.beginPath();
-      const p0 = v.pts[0];
-      bctx.moveTo(padX + p0[0] * matW, padY + p0[1] * matH);
-      for (let i = 1; i < v.pts.length - 1; i++) {
-        const curr = v.pts[i];
-        const next = v.pts[i + 1];
-        const mx = padX + ((curr[0] + next[0]) * 0.5) * matW;
-        const my = padY + ((curr[1] + next[1]) * 0.5) * matH;
-        bctx.quadraticCurveTo(padX + curr[0] * matW, padY + curr[1] * matH, mx, my);
+      // Soft organic matte slate mineral clouds (low contrast architectural stone texture)
+      for (let i = 0; i < 24; i++) {
+        const cx = rng() * w;
+        const cy = rng() * h;
+        const r = Math.max(w, h) * (0.09 + rng() * 0.18);
+        const bright = i % 2 === 0;
+        const cloud = bctx.createRadialGradient(cx, cy, r * 0.05, cx, cy, r);
+        cloud.addColorStop(0, bright ? 'rgba(255, 252, 246, 0.028)' : 'rgba(6, 7, 10, 0.09)');
+        cloud.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        bctx.fillStyle = cloud;
+        bctx.beginPath();
+        bctx.arc(cx, cy, r, 0, Math.PI * 2);
+        bctx.fill();
       }
-      const last = v.pts[v.pts.length - 1];
-      bctx.lineTo(padX + last[0] * matW, padY + last[1] * matH);
-      bctx.stroke();
 
-      // Whisper-thin champagne-gold mineral shimmer companion vein
-      bctx.strokeStyle = 'rgba(250, 232, 206, 0.35)';
-      bctx.lineWidth = 0.9;
+      // Subtle architectural mineral quartz hairline veins
       bctx.save();
-      bctx.translate(2, 2.5);
-      bctx.stroke();
+      bctx.lineCap = 'round';
+      for (let i = 0; i < 5; i++) {
+        bctx.strokeStyle = i % 2 === 0 ? 'rgba(255, 250, 244, 0.032)' : 'rgba(180, 194, 220, 0.024)';
+        bctx.lineWidth = 0.9 + rng() * 1.1;
+        bctx.beginPath();
+        let vx = rng() * w * 0.3;
+        let vy = rng() * h;
+        bctx.moveTo(vx, vy);
+        for (let s = 0; s < 5; s++) {
+          vx += w * (0.16 + rng() * 0.12);
+          vy += (rng() - 0.5) * h * 0.24;
+          bctx.lineTo(vx, vy);
+        }
+        bctx.stroke();
+      }
       bctx.restore();
+
+      // Fine matte ceramic/stone micro-grain specks
+      for (let i = 0; i < 420; i++) {
+        const gx = rng() * w;
+        const gy = rng() * h;
+        const gs = 0.7 + rng() * 1.25;
+        bctx.fillStyle = i % 3 === 0 ? 'rgba(255, 255, 255, 0.035)' : 'rgba(0, 0, 0, 0.11)';
+        bctx.fillRect(gx, gy, gs, gs);
+      }
+
+      // Warm overhead studio softbox keylight pool centered on hero stage
+      const keyLight = bctx.createRadialGradient(
+        w * 0.5,
+        h * 0.43,
+        10,
+        w * 0.5,
+        h * 0.45,
+        Math.min(w, h) * 0.54,
+      );
+      keyLight.addColorStop(0, 'rgba(255, 248, 236, 0.075)');
+      keyLight.addColorStop(0.55, 'rgba(232, 236, 250, 0.025)');
+      keyLight.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      bctx.fillStyle = keyLight;
+      bctx.fillRect(0, 0, w, h);
+
+      // Subtle architectural hairline vignette frame + discrete studio watermark
+      bctx.fillStyle = 'rgba(255, 250, 244, 0.14)';
+      bctx.font = '600 10px "Inter", "PingFang SC", system-ui, sans-serif';
+      bctx.textAlign = 'right';
+      bctx.textBaseline = 'bottom';
+      bctx.fillText('CRISPY ATELIER · ASMR STUDIO', w - 20, h - 18);
+    } else {
+      // Warm boutique travertine / ivory micro-cement patisserie table (Video 2 aesthetic)
+      const deskGrad = bctx.createRadialGradient(
+        w * 0.48,
+        h * 0.4,
+        Math.min(w, h) * 0.05,
+        w * 0.5,
+        h * 0.5,
+        Math.max(w, h) * 0.82,
+      );
+      deskGrad.addColorStop(0, '#FAF7F2');
+      deskGrad.addColorStop(0.52, '#F1ECE3');
+      deskGrad.addColorStop(1, '#E2DBD0');
+      bctx.fillStyle = deskGrad;
+      bctx.fillRect(0, 0, w, h);
+
+      // Soft warm plaster / micro-cement tonal clouds
+      for (let i = 0; i < 22; i++) {
+        const cx = rng() * w;
+        const cy = rng() * h;
+        const r = Math.max(w, h) * (0.08 + rng() * 0.17);
+        const warm = i % 2 === 0;
+        const cloud = bctx.createRadialGradient(cx, cy, r * 0.05, cx, cy, r);
+        cloud.addColorStop(0, warm ? 'rgba(255, 255, 252, 0.24)' : 'rgba(176, 158, 138, 0.065)');
+        cloud.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        bctx.fillStyle = cloud;
+        bctx.beginPath();
+        bctx.arc(cx, cy, r, 0, Math.PI * 2);
+        bctx.fill();
+      }
+
+      // Whisper-subtle travertine stone mineral flecks
+      for (let i = 0; i < 360; i++) {
+        const gx = rng() * w;
+        const gy = rng() * h;
+        const gs = 0.7 + rng() * 1.2;
+        bctx.fillStyle = i % 2 === 0 ? 'rgba(148, 132, 114, 0.065)' : 'rgba(255, 255, 255, 0.22)';
+        bctx.fillRect(gx, gy, gs, gs);
+      }
+
+      // Warm morning window softbox reflection
+      const sunPool = bctx.createRadialGradient(
+        w * 0.48,
+        h * 0.42,
+        12,
+        w * 0.5,
+        h * 0.46,
+        Math.min(w, h) * 0.58,
+      );
+      sunPool.addColorStop(0, 'rgba(255, 254, 248, 0.48)');
+      sunPool.addColorStop(0.6, 'rgba(255, 250, 242, 0.12)');
+      sunPool.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      bctx.fillStyle = sunPool;
+      bctx.fillRect(0, 0, w, h);
+
+      bctx.fillStyle = 'rgba(104, 92, 82, 0.22)';
+      bctx.font = '600 10px "Inter", "PingFang SC", system-ui, sans-serif';
+      bctx.textAlign = 'right';
+      bctx.textBaseline = 'bottom';
+      bctx.fillText('CRISPY ATELIER · ASMR STUDIO', w - 20, h - 18);
     }
-
-    // Warm overhead studio softbox ring-light bounce reflection
-    const ringLight = bctx.createRadialGradient(
-      w * 0.45,
-      h * 0.34,
-      Math.min(w, h) * 0.04,
-      w * 0.48,
-      h * 0.44,
-      Math.max(w, h) * 0.52,
-    );
-    ringLight.addColorStop(0, 'rgba(255, 255, 252, 0.52)');
-    ringLight.addColorStop(0.55, 'rgba(255, 248, 242, 0.14)');
-    ringLight.addColorStop(1, 'rgba(255, 245, 248, 0)');
-    bctx.fillStyle = ringLight;
-    bctx.fillRect(padX, padY, matW, matH);
-
-    // Subtle embossed studio mat rim highlight
-    traceRoundedRect(bctx, padX + 1.5, padY + 1.5, matW - 3, matH - 3, Math.max(4, matRad - 1.5));
-    bctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-    bctx.lineWidth = 2;
-    bctx.stroke();
-
-    // Delicate stitched silicone mat border emboss (inset 10px)
-    const stitchInset = Math.min(12, Math.min(matW, matH) * 0.035);
-    traceRoundedRect(
-      bctx,
-      padX + stitchInset,
-      padY + stitchInset,
-      matW - stitchInset * 2,
-      matH - stitchInset * 2,
-      Math.max(6, matRad - stitchInset * 0.7),
-    );
-    bctx.setLineDash([7, 6]);
-    bctx.strokeStyle = 'rgba(232, 184, 200, 0.44)';
-    bctx.lineWidth = 1.4;
-    bctx.stroke();
-    bctx.setLineDash([]);
-
-    // Ultra-subtle boutique studio emboss stamp in bottom-right corner
-    bctx.fillStyle = 'rgba(202, 158, 172, 0.24)';
-    bctx.font = '600 11px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
-    bctx.textAlign = 'right';
-    bctx.textBaseline = 'bottom';
-    bctx.fillText('CRISPY STUDIO · 脆皮盲盒屋', padX + matW - stitchInset - 10, padY + matH - stitchInset - 8);
-
-    bctx.restore();
-
-    // Outer silicone edge bevel stroke
-    traceRoundedRect(bctx, padX, padY, matW, matH, matRad);
-    bctx.strokeStyle = 'rgba(236, 198, 210, 0.55)';
-    bctx.lineWidth = 1.5;
-    bctx.stroke();
 
     this.bgCache = off;
     this.bgCacheKey = key;
   }
 
-  private drawStudioBackground(ctx: CanvasRenderingContext2D, scene: RenderSceneSnapshot): void {
-    if (!this.bgCache) {
-      this.rebuildBackgroundCache();
+  private drawStudioBackground(
+    ctx: CanvasRenderingContext2D,
+    scene: RenderSceneSnapshot,
+    theme: StudioTheme,
+  ): void {
+    const expectedKey = `${this.width}x${this.height}@${this.dpr}:${theme}`;
+    if (!this.bgCache || this.bgCacheKey !== expectedKey) {
+      this.rebuildBackgroundCache(theme);
     }
     if (this.bgCache) {
       ctx.drawImage(this.bgCache, 0, 0, this.width, this.height);
     } else {
-      ctx.fillStyle = '#FFF8F3';
+      ctx.fillStyle = theme === 'cream' ? '#F3EEE6' : '#1E2025';
       ctx.fillRect(0, 0, this.width, this.height);
     }
 
-    // Fever mode joyful pastel rainbow studio spotlight ambience!
+    // Fever mode refined ambient color spotlights!
     if (scene.feverActive) {
       const t = scene.elapsedMs * 0.0022;
       const w = this.width;
       const h = this.height;
+      const alphaScale = theme === 'slate' ? 0.2 : 0.24;
       const spots: Array<{ x: number; y: number; color: string; r: number }> = [
         {
           x: w * (0.25 + 0.14 * Math.cos(t)),
           y: h * (0.28 + 0.12 * Math.sin(t * 1.1)),
-          color: 'rgba(255, 166, 208, 0.24)',
+          color: `rgba(232, 114, 160, ${alphaScale})`,
           r: Math.max(w, h) * 0.44,
         },
         {
           x: w * (0.75 + 0.14 * Math.sin(t * 0.9)),
           y: h * (0.3 + 0.12 * Math.cos(t * 1.2)),
-          color: 'rgba(255, 224, 130, 0.24)',
+          color: `rgba(236, 188, 94, ${alphaScale})`,
           r: Math.max(w, h) * 0.44,
         },
         {
           x: w * (0.5 + 0.18 * Math.cos(t * 1.3 + 2)),
           y: h * (0.72 + 0.1 * Math.sin(t * 0.8)),
-          color: 'rgba(156, 238, 220, 0.24)',
+          color: `rgba(116, 206, 188, ${alphaScale})`,
           r: Math.max(w, h) * 0.46,
         },
       ];
@@ -537,7 +546,11 @@ export class CanvasRenderer {
    * Renders persistent multi-lobed glossy jam/syrup/cream goo splats on the studio mat
    * with soft contact shadows and wet white highlight arcs.
    */
-  private drawGooSplats(ctx: CanvasRenderingContext2D, splats: GooSplat[]): void {
+  private drawGooSplats(
+    ctx: CanvasRenderingContext2D,
+    splats: GooSplat[],
+    theme: StudioTheme,
+  ): void {
     if (splats.length === 0) return;
 
     for (let i = 0; i < splats.length; i++) {
@@ -573,9 +586,9 @@ export class CanvasRenderer {
 
       // Subtle glossy puddle contact shadow
       ctx.save();
-      ctx.translate(1.5, 3);
+      ctx.translate(1.5, 3.2);
       traceSplat();
-      ctx.fillStyle = withAlpha(shiftColor(s.color, -0.35), 0.22);
+      ctx.fillStyle = theme === 'slate' ? 'rgba(0, 0, 0, 0.36)' : withAlpha(shiftColor(s.color, -0.35), 0.18);
       ctx.fill();
       ctx.restore();
 
@@ -600,15 +613,15 @@ export class CanvasRenderer {
       ctx.lineWidth = Math.max(1, s.radius * 0.045);
       ctx.stroke();
 
-      // Wet white specular highlight arc + tiny gloss dot
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+      // Wet studio softbox specular highlight arc + tiny gloss dot
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.68)';
       ctx.lineWidth = Math.max(1.8, s.radius * 0.1);
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.arc(0, 0, s.radius * 0.56, Math.PI * 1.05, Math.PI * 1.5);
       ctx.stroke();
 
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.84)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
       ctx.beginPath();
       ctx.arc(-s.radius * 0.42, s.radius * 0.16, Math.max(1.5, s.radius * 0.08), 0, Math.PI * 2);
       ctx.fill();
@@ -816,11 +829,16 @@ export class CanvasRenderer {
   }
 
   /**
-   * Draws the translucent, jiggly spring-mass Softbody Jelly Core with smooth
-   * quadratic midpoint splines, CoreTexture internals, thumb press indent, and
-   * optional melting 'bliss' kawaii face.
+   * Draws the lush, jiggly spring-mass Softbody Core with smooth quadratic splines,
+   * CoreTexture internals, organic broken-shell dough marbling (`scene.marbleMix`),
+   * and studio softbox highlights.
    */
-  private drawSoftbodyCore(ctx: CanvasRenderingContext2D, scene: RenderSceneSnapshot): void {
+  private drawSoftbodyCore(
+    ctx: CanvasRenderingContext2D,
+    scene: RenderSceneSnapshot,
+    maskedForCracking = false,
+    theme: StudioTheme = 'slate',
+  ): void {
     const body: SoftbodyState = scene.softbody;
     const core: CoreSpec = scene.squishyDef.core;
     const nodes = body.nodes;
@@ -867,37 +885,39 @@ export class CanvasRenderer {
       ctx.closePath();
     };
 
-    // 1. Soft tinted studio contact shadow underneath the jelly core
-    ctx.save();
-    traceSmoothSoftbody(2, 10);
-    ctx.fillStyle = withAlpha(shiftColor(core.secondaryColor, -0.35), 0.24);
-    ctx.fill();
-    ctx.restore();
+    // 1. Soft studio contact shadow underneath the exposed core (skipped when masked inside shell)
+    if (!maskedForCracking) {
+      ctx.save();
+      traceSmoothSoftbody(2, 11);
+      ctx.fillStyle = theme === 'slate' ? 'rgba(0, 0, 0, 0.42)' : 'rgba(64, 52, 44, 0.18)';
+      ctx.fill();
+      ctx.restore();
+    }
 
-    // 2. Clipped multi-layer translucent jelly core
+    // 2. Clipped multi-layer edible cream/fruit-flesh/butter core
     ctx.save();
     traceSmoothSoftbody(0, 0);
     ctx.clip();
 
-    // Base luscious jelly radial volume gradient
+    // Base luscious volumetric gradient
     const baseGrad = ctx.createRadialGradient(
-      cx - spanRx * 0.3,
-      cy - spanRy * 0.32,
+      cx - spanRx * 0.28,
+      cy - spanRy * 0.3,
       maxR * 0.08,
       cx,
       cy + spanRy * 0.08,
       maxR * 1.15,
     );
-    baseGrad.addColorStop(0, shiftColor(core.highlightColor, 0.35));
+    baseGrad.addColorStop(0, shiftColor(core.highlightColor, 0.28));
     baseGrad.addColorStop(0.32, core.highlightColor);
-    baseGrad.addColorStop(0.7, core.color);
+    baseGrad.addColorStop(0.72, core.color);
     baseGrad.addColorStop(1, core.secondaryColor);
     ctx.fillStyle = baseGrad;
     ctx.fillRect(minX - 24, minY - 24, maxX - minX + 48, maxY - minY + 48);
 
-    // Subsurface backlit jelly glow
+    // Subtle organic subsurface warmth
     const subGlow = ctx.createRadialGradient(cx, cy, maxR * 0.05, cx, cy, maxR * 0.85);
-    subGlow.addColorStop(0, withAlpha(shiftColor(core.highlightColor, 0.5), 0.4));
+    subGlow.addColorStop(0, withAlpha(shiftColor(core.highlightColor, 0.42), 0.34));
     subGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
     ctx.fillStyle = subGlow;
     ctx.fillRect(minX - 24, minY - 24, maxX - minX + 48, maxY - minY + 48);
@@ -905,13 +925,29 @@ export class CanvasRenderer {
     // CoreTexture inner suspension details (jam/jelly/cream/pearls/foam/confetti)
     this.drawCoreTextureInternals(ctx, core, cx, cy, spanRx, spanRy, body.kneadProgress, scene.elapsedMs);
 
+    // Organic shell-pigment marbling ribbons & embedded crushed crust flecks as you knead (Video 2 look!)
+    const outerLayer = scene.squishyDef.layers[0];
+    if (outerLayer && scene.marbleMix > 0.03) {
+      this.drawDoughMarbling(
+        ctx,
+        outerLayer,
+        cx,
+        cy,
+        spanRx,
+        spanRy,
+        clamp(scene.marbleMix, 0, 1),
+        body.kneadProgress,
+        scene.elapsedMs,
+      );
+    }
+
     // Tactile thumb press indentation shadow when actively kneading!
     if (scene.pointerDown && scene.pointerPos) {
       const px = scene.pointerPos.x;
       const py = scene.pointerPos.y;
-      const indentR = Math.max(26, maxR * 0.42);
+      const indentR = Math.max(26, maxR * 0.44);
       const indent = ctx.createRadialGradient(px, py, 2, px, py, indentR);
-      indent.addColorStop(0, withAlpha(shiftColor(core.secondaryColor, -0.35), 0.36));
+      indent.addColorStop(0, withAlpha(shiftColor(core.secondaryColor, -0.4), 0.38));
       indent.addColorStop(0.55, withAlpha(core.secondaryColor, 0.14));
       indent.addColorStop(1, 'rgba(255, 255, 255, 0)');
       ctx.fillStyle = indent;
@@ -919,55 +955,169 @@ export class CanvasRenderer {
       ctx.arc(px, py, indentR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Tiny glossy rim ridge around pressed finger dimple
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-      ctx.lineWidth = 2.2;
+      // Subtle glossy ridge around pressed finger dimple
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.38)';
+      ctx.lineWidth = 2.0;
       ctx.beginPath();
-      ctx.arc(px, py, indentR * 0.58, Math.PI * 0.85, Math.PI * 1.65);
+      ctx.arc(px, py, indentR * 0.56, Math.PI * 0.85, Math.PI * 1.65);
       ctx.stroke();
     }
 
-    // Wet glossy specular jelly highlight arcs
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+    // Diffused studio softbox specular reflection + subtle wet sheen
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.44)';
     ctx.beginPath();
     ctx.ellipse(
       cx - spanRx * 0.34,
-      cy - spanRy * 0.36,
-      spanRx * 0.25,
-      spanRy * 0.11,
-      -0.48,
+      cy - spanRy * 0.34,
+      spanRx * 0.24,
+      spanRy * 0.095,
+      -0.46,
       0,
       Math.PI * 2,
     );
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
     ctx.beginPath();
-    ctx.arc(cx - spanRx * 0.52, cy - spanRy * 0.14, Math.max(3, maxR * 0.055), 0, Math.PI * 2);
+    ctx.arc(cx - spanRx * 0.5, cy - spanRy * 0.14, Math.max(2.6, maxR * 0.045), 0, Math.PI * 2);
     ctx.fill();
 
-    // Soft bottom-right bounced jelly rim glow
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
-    ctx.lineWidth = Math.max(3, maxR * 0.06);
+    // Soft bottom-right studio bounce rim light
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+    ctx.lineWidth = Math.max(2.5, maxR * 0.05);
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.ellipse(cx, cy, spanRx * 0.78, spanRy * 0.76, 0, Math.PI * 0.12, Math.PI * 0.44);
     ctx.stroke();
 
-    // Melting starry-eyed bliss kawaii face on the squishy jelly core!
-    if (scene.squishyDef.kawaiiFace) {
+    // Optional kawaii face (disabled for photorealistic catalog & DIY items)
+    if (scene.squishyDef.kawaiiFace && !maskedForCracking) {
       const faceScale = clamp(Math.min(spanRx, spanRy) / 78, 0.55, 1.35);
       drawKawaiiFace(ctx, cx, cy + spanRy * 0.05, faceScale, scene.faceMood, scene.elapsedMs);
     }
 
     ctx.restore();
 
-    // 3. Translucent glossy wet edge rim stroke around the softbody contour
+    // 3. Soft translucent wet edge rim stroke around unconstrained softbody contour
+    if (!maskedForCracking) {
+      ctx.save();
+      traceSmoothSoftbody(0, 0);
+      ctx.strokeStyle = withAlpha(shiftColor(core.highlightColor, 0.35), 0.54);
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Blends organic painterly outer-shell pigment washes, fine folded marble veins,
+   * and crushed crust flecks into the soft core as the player kneads (Video 2 look).
+   */
+  private drawDoughMarbling(
+    ctx: CanvasRenderingContext2D,
+    outerLayer: ShellLayerSpec,
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    mix: number,
+    kneadProgress: number,
+    elapsedMs: number,
+  ): void {
+    const minR = Math.min(rx, ry);
+    const phase = kneadProgress * 3.1 + elapsedMs * 0.00018;
+
     ctx.save();
-    traceSmoothSoftbody(0, 0);
-    ctx.strokeStyle = withAlpha(shiftColor(core.highlightColor, 0.45), 0.72);
-    ctx.lineWidth = 2.4;
-    ctx.stroke();
+    ctx.translate(cx, cy);
+
+    // 1. Soft diffused marbled pigment clouds folded into the cream/pulp
+    const cloudCount = 5;
+    for (let c = 0; c < cloudCount; c++) {
+      const a = c * 1.28 + phase * (c % 2 === 0 ? 0.35 : -0.28);
+      const dist = minR * (0.16 + (c % 3) * 0.21);
+      const ox = Math.cos(a) * dist * (rx / minR);
+      const oy = Math.sin(a) * dist * (ry / minR);
+      const cr = minR * (0.28 + (c % 3) * 0.08 + mix * 0.08);
+      const col = c % 2 === 0 ? outerLayer.color : outerLayer.rimColor;
+      const g = ctx.createRadialGradient(ox, oy, cr * 0.08, ox, oy, cr);
+      g.addColorStop(0, withAlpha(col, clamp(mix * 0.28, 0, 0.32)));
+      g.addColorStop(0.55, withAlpha(col, clamp(mix * 0.14, 0, 0.16)));
+      g.addColorStop(1, withAlpha(col, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(ox, oy, cr * 1.22, cr * 0.72, a + 0.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Delicate organic folded marble veins (thin, soft, uneven — never a uniform pinwheel)
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const veinCount = 5;
+    for (let r = 0; r < veinCount; r++) {
+      const seedA = r * 1.37 + phase * (r % 2 === 0 ? 0.22 : -0.18);
+      const startR = minR * (0.1 + (r % 3) * 0.12);
+      const endR = minR * (0.52 + (r % 2) * 0.22);
+      const sx = Math.cos(seedA) * startR * (rx / minR);
+      const sy = Math.sin(seedA) * startR * (ry / minR);
+      const c1x = Math.cos(seedA + 0.62) * (startR + endR) * 0.42 * (rx / minR);
+      const c1y = Math.sin(seedA + 0.62) * (startR + endR) * 0.42 * (ry / minR);
+      const c2x = Math.cos(seedA + 1.25) * endR * 0.78 * (rx / minR);
+      const c2y = Math.sin(seedA + 1.25) * endR * 0.78 * (ry / minR);
+      const ex = Math.cos(seedA + 1.65) * endR * (rx / minR);
+      const ey = Math.sin(seedA + 1.65) * endR * (ry / minR);
+
+      ctx.strokeStyle = withAlpha(
+        r % 2 === 0 ? outerLayer.color : outerLayer.rimColor,
+        clamp(mix * (0.18 + (r % 3) * 0.04), 0, 0.28),
+      );
+      ctx.lineWidth = Math.max(1.8, minR * (0.024 + (r % 3) * 0.011) * (0.7 + mix * 0.45));
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.bezierCurveTo(c1x, c1y, c2x, c2y, ex, ey);
+      ctx.stroke();
+    }
+
+    // 3. Crushed irregular crust / wax crumb nuggets clinging in the soft flesh
+    const fleckCount = Math.min(20, Math.floor(5 + mix * 16));
+    for (let i = 0; i < fleckCount; i++) {
+      const a = i * 2.39996 + kneadProgress * 1.85;
+      const dist = Math.sqrt((i + 0.6) / (fleckCount + 1)) * 0.78;
+      const fx = Math.cos(a) * rx * dist;
+      const fy = Math.sin(a) * ry * dist;
+      const fw = 2.8 + (i % 4) * 1.9;
+      const fh = 1.9 + (i % 3) * 1.3;
+      ctx.save();
+      ctx.translate(fx, fy);
+      ctx.rotate(a + i * 0.9);
+      // Soft recessed micro-shadow beneath embedded crumb
+      ctx.fillStyle = `rgba(18, 16, 20, ${clamp(mix * 0.26, 0, 0.26)})`;
+      ctx.beginPath();
+      ctx.ellipse(0.9, 1.3, fw * 0.55, fh * 0.52, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle pale fractured wax cross-section lip
+      ctx.fillStyle = `rgba(244, 240, 232, ${clamp(mix * 0.68, 0, 0.68)})`;
+      ctx.beginPath();
+      ctx.moveTo(-fw * 0.42 + 0.6, -fh * 0.28 + 0.7);
+      ctx.lineTo(fw * 0.26 + 0.6, -fh * 0.48 + 0.7);
+      ctx.lineTo(fw * 0.48 + 0.6, fh * 0.26 + 0.7);
+      ctx.lineTo(-fw * 0.18 + 0.6, fh * 0.44 + 0.7);
+      ctx.closePath();
+      ctx.fill();
+      // Outer shell pigment crust bit
+      ctx.fillStyle = withAlpha(
+        i % 3 === 0 ? outerLayer.rimColor : outerLayer.color,
+        clamp(0.32 + mix * 0.58, 0, 0.88),
+      );
+      ctx.beginPath();
+      ctx.moveTo(-fw * 0.52, -fh * 0.28);
+      ctx.lineTo(fw * 0.18, -fh * 0.52);
+      ctx.lineTo(fw * 0.52, fh * 0.22);
+      ctx.lineTo(-fw * 0.22, fh * 0.48);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
     ctx.restore();
   }
 
@@ -988,28 +1138,38 @@ export class CanvasRenderer {
 
     switch (core.texture) {
       case 'jam': {
-        // Glossy berry compote swirls + tiny juicy seeds
-        ctx.strokeStyle = withAlpha(core.gooColor, 0.45);
-        ctx.lineWidth = Math.max(5, minR * 0.14);
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        for (let a = 0; a < Math.PI * 3.2; a += 0.25) {
-          const r = (a / (Math.PI * 3.2)) * minR * 0.72;
-          const x = Math.cos(a + t * 0.4) * r;
-          const y = Math.sin(a + t * 0.4) * r;
-          if (a === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-
-        // Tiny glossy berry seeds
-        ctx.fillStyle = withAlpha(shiftColor(core.secondaryColor, -0.45), 0.6);
-        for (let i = 0; i < 16; i++) {
-          const a = i * 2.39996 + kneadProgress * 1.4;
-          const d = Math.sqrt((i + 1) / 17) * 0.72;
+        // Soft juicy fruit-pulp radial translucency & realistic suspended micro-seeds (Video 1 blueberry look!)
+        for (let w = 0; w < 3; w++) {
+          const wa = w * 2.09 + t * 0.18;
+          const wr = minR * 0.34;
+          const wx = Math.cos(wa) * wr * 0.52;
+          const wy = Math.sin(wa) * wr * 0.52;
+          const pulp = ctx.createRadialGradient(wx, wy, 2, wx, wy, minR * 0.54);
+          pulp.addColorStop(0, withAlpha(core.gooColor, 0.22));
+          pulp.addColorStop(1, withAlpha(core.gooColor, 0));
+          ctx.fillStyle = pulp;
           ctx.beginPath();
-          ctx.ellipse(Math.cos(a) * rx * d, Math.sin(a) * ry * d, 2.5, 1.5, a, 0, Math.PI * 2);
+          ctx.ellipse(wx, wy, minR * 0.56, minR * 0.36, wa, 0, Math.PI * 2);
           ctx.fill();
+        }
+
+        // Organic translucent fruit pulp seeds with tiny moist specular highlights
+        const seedCol = withAlpha(shiftColor(core.secondaryColor, -0.52), 0.62);
+        for (let i = 0; i < 22; i++) {
+          const a = i * 2.39996 + kneadProgress * 1.4;
+          const d = Math.sqrt((i + 1) / 23) * 0.74;
+          const sx = Math.cos(a) * rx * d;
+          const sy = Math.sin(a) * ry * d;
+          ctx.fillStyle = seedCol;
+          ctx.beginPath();
+          ctx.ellipse(sx, sy, 2.4, 1.35, a, 0, Math.PI * 2);
+          ctx.fill();
+          if (i % 3 === 0) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.beginPath();
+            ctx.arc(sx - 0.8, sy - 0.7, 0.85, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
         break;
       }
@@ -1022,12 +1182,12 @@ export class CanvasRenderer {
           const bx = Math.cos(a) * rx * d;
           const by = Math.sin(a) * ry * d;
           const br = Math.max(2.5, minR * (0.04 + (i % 4) * 0.02));
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
-          ctx.lineWidth = 1.3;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.56)';
+          ctx.lineWidth = 1.25;
           ctx.beginPath();
           ctx.arc(bx, by, br, 0, Math.PI * 2);
           ctx.stroke();
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
           ctx.beginPath();
           ctx.arc(bx - br * 0.3, by - br * 0.3, br * 0.26, 0, Math.PI * 2);
           ctx.fill();
@@ -1036,13 +1196,13 @@ export class CanvasRenderer {
       }
 
       case 'cream': {
-        // Velvety whipped chantilly cream spiral ribbons
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.48)';
+        // Velvety whipped chantilly cream / molten butter spiral ribbons
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.44)';
         ctx.lineWidth = Math.max(6, minR * 0.15);
         ctx.lineCap = 'round';
         for (let ring = 0; ring < 2; ring++) {
           ctx.beginPath();
-          const baseR = minR * (0.3 + ring * 0.28);
+          const baseR = minR * (0.28 + ring * 0.28);
           ctx.arc(0, 0, baseR, t * 0.2 + ring * 1.4, t * 0.2 + ring * 1.4 + Math.PI * 1.2);
           ctx.stroke();
         }
@@ -1067,7 +1227,7 @@ export class CanvasRenderer {
           ctx.arc(px, py, pr, 0, Math.PI * 2);
           ctx.fill();
 
-          ctx.fillStyle = 'rgba(255, 245, 234, 0.88)';
+          ctx.fillStyle = 'rgba(255, 245, 234, 0.85)';
           ctx.beginPath();
           ctx.arc(px - pr * 0.3, py - pr * 0.3, pr * 0.24, 0, Math.PI * 2);
           ctx.fill();
@@ -1076,7 +1236,7 @@ export class CanvasRenderer {
       }
 
       case 'foam': {
-        // Airy fluffy pastel cloud bubbles
+        // Airy fluffy cloud bubbles
         const cols = core.particleColors.length > 0 ? core.particleColors : ['#FFD6E8', '#D6F5FF', '#FFF3C4'];
         for (let i = 0; i < 16; i++) {
           const a = i * 2.39996 + Math.cos(t * 0.6 + i) * 0.1;
@@ -1093,7 +1253,7 @@ export class CanvasRenderer {
       }
 
       case 'confetti': {
-        // Joyful pastel metallic confetti & twinkling micro-stars suspended in glaze!
+        // Metallic confetti & twinkling micro-stars suspended in glaze!
         const cols = core.particleColors.length > 0 ? core.particleColors : ['#FF6B9D', '#FFD166', '#4CE0B3', '#A78BFA'];
         for (let i = 0; i < 18; i++) {
           const a = i * 2.39996 + kneadProgress * 1.8;
@@ -1119,9 +1279,356 @@ export class CanvasRenderer {
   }
 
   /**
-   * Renders the active nested glossy shell layer with 2.5D studio contact shadow,
-   * multi-layer rim peek, elastic deformation, press indentation shading, and
-   * razor-sharp glowing hairline cracks.
+   * Renders the exposed wobbling Softbody Core (or nested inner shell layer) cleanly masked
+   * inside the outer photorealistic sprite silhouette while the shell is partially cracked,
+   * so fruit flesh / cream / nested layers never bleed outside the real fruit contour!
+   */
+  private drawExposedCoreUnderShell(
+    ctx: CanvasRenderingContext2D,
+    scene: RenderSceneSnapshot,
+    rx: number,
+    ry: number,
+    spriteBundle: SpriteBundle | null,
+    theme: StudioTheme,
+    nextLayer: ShellLayerSpec | null = null,
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    const maxR = Math.max(rx, ry);
+    const boxPad = Math.ceil(maxR * 1.38);
+    const boxSize = boxPad * 2;
+    const pixelSize = Math.max(32, Math.round(boxSize * this.dpr));
+
+    if (!this.coreMaskCanvas) {
+      this.coreMaskCanvas = document.createElement('canvas');
+    }
+    if (this.coreMaskCanvas.width !== pixelSize || this.coreMaskCanvas.height !== pixelSize) {
+      this.coreMaskCanvas.width = pixelSize;
+      this.coreMaskCanvas.height = pixelSize;
+    }
+
+    const mctx = this.coreMaskCanvas.getContext('2d');
+    if (!mctx) return;
+
+    mctx.save();
+    mctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    mctx.clearRect(0, 0, boxSize, boxSize);
+
+    // 1. Draw either the nested next shell layer OR the live jiggly softbody core centered at (boxPad, boxPad)
+    mctx.save();
+    if (nextLayer) {
+      mctx.translate(boxPad, boxPad);
+      // Fill full oversized ellipse first so any non-matching silhouette (e.g. pear guava) is completely covered
+      const g = mctx.createRadialGradient(-rx * 0.25, -ry * 0.28, Math.min(rx, ry) * 0.08, 0, 0, maxR * 1.2);
+      g.addColorStop(0, shiftColor(nextLayer.highlightColor, 0.22));
+      g.addColorStop(0.55, nextLayer.color);
+      g.addColorStop(1, nextLayer.rimColor);
+      mctx.fillStyle = g;
+      mctx.fillRect(-boxPad, -boxPad, boxSize, boxSize);
+
+      // Subtle glossy highlight & interior detail
+      drawShapeDetails(
+        mctx,
+        scene.squishyDef.shape,
+        rx * 0.96,
+        ry * 0.96,
+        nextLayer,
+        scene.faceMood,
+        scene.elapsedMs,
+        false,
+      );
+    } else {
+      mctx.translate(boxPad - scene.softbody.cx, boxPad - scene.softbody.cy);
+      this.drawSoftbodyCore(mctx, scene, true, theme);
+    }
+    mctx.restore();
+
+    // 2. Mask cleanly to 96.8% of the photorealistic sprite silhouette (or dessert path)
+    mctx.globalCompositeOperation = 'destination-in';
+    mctx.save();
+    mctx.translate(boxPad, boxPad);
+    if (spriteBundle) {
+      const maskScale = SPRITE_DRAW_SCALE * 0.968;
+      mctx.drawImage(
+        spriteBundle.image,
+        -rx * maskScale,
+        -ry * maskScale,
+        rx * 2 * maskScale,
+        ry * 2 * maskScale,
+      );
+    } else {
+      traceDessertPath(mctx, scene.squishyDef.shape, rx * 0.97, ry * 0.97);
+      mctx.fillStyle = '#000000';
+      mctx.fill();
+    }
+    mctx.restore();
+    mctx.globalCompositeOperation = 'source-over';
+    mctx.restore();
+
+    ctx.drawImage(this.coreMaskCanvas, -boxPad, -boxPad, boxSize, boxSize);
+  }
+
+  /**
+   * Draws a single unbroken Voronoi ShellPlate at its shifted mosaic transform:
+   * 1. Recessed overhang shadow cast strictly onto exposed interior flesh/cream along cracked edges
+   * 2. Thick pale creamy fractured wax cross-section wall strictly along interior Voronoi seams
+   *    (sprite stays unshifted relative to clip offset so ZERO white fringe pokes outside outer contour!)
+   * 3. Photorealistic macro crust slice (or procedural shell layer for DIY / inner layers)
+   */
+  private drawShellPlate(
+    ctx: CanvasRenderingContext2D,
+    plate: ShellPlate,
+    scene: RenderSceneSnapshot,
+    rx: number,
+    ry: number,
+    activeLayer: ShellLayerSpec,
+    layerIdx: number,
+    peekColor: string,
+    spriteBundle: SpriteBundle | null,
+    localPx: number | null,
+    localPy: number | null,
+  ): void {
+    const def = scene.squishyDef;
+    const drawW = rx * 2 * SPRITE_DRAW_SCALE;
+    const drawH = ry * 2 * SPRITE_DRAW_SCALE;
+    const drawX = -rx * SPRITE_DRAW_SCALE;
+    const drawY = -ry * SPRITE_DRAW_SCALE;
+
+    ctx.save();
+    ctx.translate(plate.centroid.x + plate.shiftX, plate.centroid.y + plate.shiftY);
+    if (plate.shiftAngle !== 0) {
+      ctx.rotate(plate.shiftAngle);
+    }
+    ctx.translate(-plate.centroid.x, -plate.centroid.y);
+
+    if (spriteBundle) {
+      const showFractureRim = plate.cracked || scene.brokenShellRatio > 0.001;
+
+      // A. Recessed overhang drop shadow cast onto exposed interior filling
+      // (clip polygon shifts by (+2.6, +5.0) while sprite shadow stays at (0,0) -> zero outside bleed!)
+      if (spriteBundle.shadow && showFractureRim) {
+        ctx.save();
+        ctx.translate(2.6, 5.0);
+        tracePolygonPoints(ctx, plate.points);
+        ctx.clip();
+        ctx.translate(-2.6, -5.0);
+        ctx.globalAlpha = 0.5;
+        ctx.drawImage(spriteBundle.shadow, drawX, drawY, drawW, drawH);
+        ctx.restore();
+      }
+
+      // B. Thick creamy-ivory fractured wax cross-section wall exclusively along interior crack edges!
+      // (clip polygon shifts while waxBevel stays unshifted -> razor-clean outer fruit silhouette!)
+      if (spriteBundle.waxBevel && showFractureRim) {
+        ctx.save();
+        ctx.translate(1.9, 2.7);
+        tracePolygonPoints(ctx, plate.points);
+        ctx.clip();
+        ctx.translate(-1.9, -2.7);
+        ctx.globalAlpha = 0.88;
+        ctx.drawImage(spriteBundle.waxBevel, drawX, drawY, drawW, drawH);
+        ctx.restore();
+
+        // Subtle opposite-lip fractured wax rim catchlight
+        ctx.save();
+        ctx.translate(-0.9, -0.9);
+        tracePolygonPoints(ctx, plate.points);
+        ctx.clip();
+        ctx.translate(0.9, 0.9);
+        ctx.globalAlpha = 0.54;
+        ctx.drawImage(spriteBundle.waxBevel, drawX, drawY, drawW, drawH);
+        ctx.restore();
+      }
+
+      // C. Clipped photorealistic macro studio crust surface
+      ctx.save();
+      tracePolygonPoints(ctx, plate.points);
+      ctx.clip();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(spriteBundle.image, drawX, drawY, drawW, drawH);
+
+      // Subtle thumb indentation shadow on plates under active finger press
+      if (localPx !== null && localPy !== null && scene.pressPressure > 0.02) {
+        const p = clamp(scene.pressPressure, 0, 1);
+        const indentR = Math.max(24, Math.min(rx, ry) * (0.34 + p * 0.24));
+        const dimple = ctx.createRadialGradient(localPx, localPy, 2, localPx, localPy, indentR);
+        dimple.addColorStop(0, `rgba(0, 0, 0, ${0.28 * p})`);
+        dimple.addColorStop(0.6, `rgba(0, 0, 0, ${0.09 * p})`);
+        dimple.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = dimple;
+        ctx.beginPath();
+        ctx.arc(localPx, localPy, indentR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Etched hairline cracks within cracked plates
+      if (scene.cracks.length > 0 && plate.cracked) {
+        this.drawShellCracks(ctx, scene.cracks, layerIdx, peekColor, scene.pressPressure);
+      }
+
+      ctx.restore();
+    } else {
+      // Procedural DIY / nested inner-layer Voronoi plate rendering
+      ctx.save();
+      traceDessertPath(ctx, def.shape, rx, ry);
+      ctx.clip();
+
+      if (plate.cracked || scene.brokenShellRatio > 0.001) {
+        // Overhang drop shadow
+        ctx.save();
+        ctx.translate(2.4, 4.8);
+        tracePolygonPoints(ctx, plate.points);
+        ctx.fillStyle = 'rgba(18, 12, 16, 0.34)';
+        ctx.fill();
+        ctx.restore();
+
+        // Pale fractured wax thickness bevel
+        ctx.save();
+        ctx.translate(1.6, 2.5);
+        tracePolygonPoints(ctx, plate.points);
+        ctx.fillStyle = shiftColor(activeLayer.highlightColor, 0.56);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.save();
+      tracePolygonPoints(ctx, plate.points);
+      ctx.clip();
+      drawShapeDetails(
+        ctx,
+        def.shape,
+        rx,
+        ry,
+        activeLayer,
+        scene.faceMood,
+        scene.elapsedMs,
+        false,
+      );
+      if (scene.cracks.length > 0 && plate.cracked) {
+        this.drawShellCracks(ctx, scene.cracks, layerIdx, peekColor, scene.pressPressure);
+      }
+      ctx.restore();
+
+      if (plate.cracked) {
+        tracePolygonPoints(ctx, plate.points);
+        ctx.strokeStyle = 'rgba(255, 252, 245, 0.65)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders an ultra-delicate artisanal cellophane / frosted patisserie sachet sheen
+   * and minimal bakery label badge (Video 2 look for guava, butter toast & pistachio tart).
+   */
+  private drawBoutiquePouchOverlay(
+    ctx: CanvasRenderingContext2D,
+    def: SquishyDef,
+    rx: number,
+    ry: number,
+    alpha: number,
+    elapsedMs: number,
+  ): void {
+    if (alpha <= 0.02 || !def.pouchStyle || def.pouchStyle === 'none') return;
+
+    const isFrosted = def.pouchStyle === 'frosted';
+    const w = rx * 2.28;
+    const h = ry * 2.26;
+    const x = -w * 0.5;
+    const y = -h * 0.5;
+    const rad = Math.min(28, Math.min(w, h) * 0.14);
+    const shimmer = 0.5 + 0.5 * Math.sin(elapsedMs * 0.0014);
+
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+
+    // Subtle translucent sachet envelope outline & surface sheen
+    traceRoundedRect(ctx, x, y, w, h, rad);
+    if (isFrosted) {
+      const frost = ctx.createLinearGradient(x, y, x + w, y + h);
+      frost.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+      frost.addColorStop(0.5, 'rgba(255, 252, 248, 0.05)');
+      frost.addColorStop(1, 'rgba(255, 255, 255, 0.12)');
+      ctx.fillStyle = frost;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+
+    // Crisp diagonal cellophane crinkle specular reflections
+    ctx.save();
+    traceRoundedRect(ctx, x, y, w, h, rad);
+    ctx.clip();
+
+    const sheenGrad = ctx.createLinearGradient(x, y, x + w * 0.85, y + h * 0.65);
+    sheenGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    sheenGrad.addColorStop(0.36, `rgba(255, 255, 255, ${(isFrosted ? 0.16 : 0.22) * (0.85 + shimmer * 0.15)})`);
+    sheenGrad.addColorStop(0.42, 'rgba(255, 255, 255, 0.03)');
+    sheenGrad.addColorStop(0.68, 'rgba(255, 255, 255, 0.11)');
+    sheenGrad.addColorStop(0.73, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = sheenGrad;
+    ctx.fillRect(x, y, w, h);
+
+    // Fine cellophane corner crease lines
+    ctx.strokeStyle = isFrosted ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.38)';
+    ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x + w * 0.1, y + h * 0.18);
+    ctx.lineTo(x + w * 0.28, y + h * 0.06);
+    ctx.moveTo(x + w * 0.74, y + h * 0.93);
+    ctx.lineTo(x + w * 0.92, y + h * 0.78);
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Minimalist Japanese-bakery cream sticker badge in lower-right corner
+    if (def.badgeText) {
+      ctx.save();
+      ctx.font = '600 11px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      const labelW = ctx.measureText(def.badgeText).width + 20;
+      const labelH = 24;
+      const bx = x + w - labelW - 14;
+      const by = y + h - labelH - 14;
+
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.18)';
+      ctx.shadowBlur = 8;
+      ctx.shadowOffsetY = 2;
+      traceRoundedRect(ctx, bx, by, labelW, labelH, 6);
+      ctx.fillStyle = 'rgba(252, 249, 242, 0.92)';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+
+      ctx.strokeStyle = 'rgba(46, 42, 38, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#2B2623';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(def.badgeText, bx + labelW * 0.5, by + labelH * 0.5 + 0.5);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders the active photorealistic (or DIY procedural) crispy shell with:
+   * - Seamless studio macro photography when intact
+   * - Real piece-by-piece Voronoi mosaic plate cracking & peeling exposing the live
+   *   contrasting soft core (or next nested shell layer) underneath with thick pale wax edges!
    */
   private drawMultiLayerShell(
     ctx: CanvasRenderingContext2D,
@@ -1130,6 +1637,7 @@ export class CanvasRenderer {
     cy: number,
     rx: number,
     ry: number,
+    theme: StudioTheme,
   ): void {
     const def = scene.squishyDef;
     const layers = def.layers;
@@ -1142,111 +1650,194 @@ export class CanvasRenderer {
 
     const scaleX = safeNum(scene.wobbleScaleX, 1) || 1;
     const scaleY = safeNum(scene.wobbleScaleY, 1) || 1;
+    const spriteBundle = layerIdx === 0 && !def.isCustom ? getSquishySpriteBundle(def.spriteUrl) : null;
+
+    const hasCrackedPlates =
+      scene.shellPlates.length > 0 &&
+      (scene.brokenShellRatio > 0.001 || scene.shellPlates.some((p) => p.cracked || p.broken));
+
+    const localPx =
+      scene.pointerDown && scene.pointerPos ? (scene.pointerPos.x - cx) / scaleX : null;
+    const localPy =
+      scene.pointerDown && scene.pointerPos ? (scene.pointerPos.y - cy) / scaleY : null;
 
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(scaleX, scaleY);
 
-    // 1. Soft plush 2.5D studio contact shadow + penumbra on the marble mat
+    // 1. Grounded studio macro photography contact shadow on the slate/cream tabletop
     ctx.save();
-    ctx.translate(0, ry * 0.14);
-    ctx.scale(1.03, 0.94);
-    traceDessertPath(ctx, def.shape, rx, ry);
-    ctx.fillStyle = 'rgba(164, 108, 126, 0.18)';
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    ctx.translate(0, ry * 0.08);
-    ctx.scale(1.01, 0.97);
-    traceDessertPath(ctx, def.shape, rx, ry);
-    ctx.fillStyle = withAlpha(shiftColor(activeLayer.rimColor, -0.35), 0.16);
-    ctx.fill();
-    ctx.restore();
-
-    // 2. Subtle nested multi-layer thickness glimpse peeking along the bottom edge
-    if (nextLayer) {
+    if (spriteBundle?.shadow) {
+      // Soft ambient outer shadow
       ctx.save();
-      ctx.translate(0, Math.min(8, ry * 0.065));
-      ctx.scale(0.985, 0.985);
+      ctx.translate(0, ry * 0.12);
+      ctx.scale(1.04, 0.94);
+      ctx.globalAlpha = theme === 'slate' ? 0.44 : 0.2;
+      ctx.drawImage(
+        spriteBundle.shadow,
+        -rx * SPRITE_DRAW_SCALE,
+        -ry * SPRITE_DRAW_SCALE,
+        rx * 2 * SPRITE_DRAW_SCALE,
+        ry * 2 * SPRITE_DRAW_SCALE,
+      );
+      ctx.restore();
+
+      // Tight contact occlusion shadow directly beneath object base
+      ctx.save();
+      ctx.translate(0, ry * 0.055);
+      ctx.scale(1.01, 0.98);
+      ctx.globalAlpha = theme === 'slate' ? 0.34 : 0.14;
+      ctx.drawImage(
+        spriteBundle.shadow,
+        -rx * SPRITE_DRAW_SCALE,
+        -ry * SPRITE_DRAW_SCALE,
+        rx * 2 * SPRITE_DRAW_SCALE,
+        ry * 2 * SPRITE_DRAW_SCALE,
+      );
+      ctx.restore();
+    } else {
+      ctx.translate(0, ry * 0.12);
+      ctx.scale(1.03, 0.94);
       traceDessertPath(ctx, def.shape, rx, ry);
-      ctx.fillStyle = nextLayer.color;
+      ctx.fillStyle = theme === 'slate' ? 'rgba(0, 0, 0, 0.42)' : 'rgba(66, 54, 46, 0.17)';
       ctx.fill();
-      ctx.strokeStyle = withAlpha(nextLayer.rimColor, 0.7);
+    }
+    ctx.restore();
+
+    if (hasCrackedPlates) {
+      // 2A. PROGRESSIVE VORONOI FRACTURE MODE:
+      // Expose either the next nested shell layer OR the live wobbling soft filling cleanly masked inside the real silhouette!
+      this.drawExposedCoreUnderShell(ctx, scene, rx, ry, spriteBundle, theme, nextLayer);
+
+      // Draw every unbroken Voronoi shell plate at its shifted, cracking mosaic transform!
+      for (let i = 0; i < scene.shellPlates.length; i++) {
+        const plate = scene.shellPlates[i];
+        if (plate.broken) continue;
+        this.drawShellPlate(
+          ctx,
+          plate,
+          scene,
+          rx,
+          ry,
+          activeLayer,
+          layerIdx,
+          peekColor,
+          spriteBundle,
+          localPx,
+          localPy,
+        );
+      }
+
+      // Gently peel/fade artisanal wrap sheen as plates crack away
+      if (layerIdx === 0 && def.pouchStyle && def.pouchStyle !== 'none') {
+        const pouchAlpha = clamp(1 - scene.brokenShellRatio * 1.5, 0, 1);
+        this.drawBoutiquePouchOverlay(ctx, def, rx, ry, pouchAlpha, scene.elapsedMs);
+      }
+    } else if (spriteBundle) {
+      // 2B. INTACT PHOTOREALISTIC STUDIO HERO (100% seamless single drawImage!)
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        spriteBundle.image,
+        -rx * SPRITE_DRAW_SCALE,
+        -ry * SPRITE_DRAW_SCALE,
+        rx * 2 * SPRITE_DRAW_SCALE,
+        ry * 2 * SPRITE_DRAW_SCALE,
+      );
+
+      // Subtle thumb compression dimple when building initial press pressure
+      if (localPx !== null && localPy !== null && scene.pressPressure > 0.01) {
+        const p = clamp(scene.pressPressure, 0, 1);
+        const indentR = Math.max(24, Math.min(rx, ry) * (0.34 + p * 0.22));
+        const dimple = ctx.createRadialGradient(localPx, localPy, 2, localPx, localPy, indentR);
+        dimple.addColorStop(0, `rgba(0, 0, 0, ${0.26 * p})`);
+        dimple.addColorStop(0.6, `rgba(0, 0, 0, ${0.08 * p})`);
+        dimple.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = dimple;
+        ctx.beginPath();
+        ctx.arc(localPx, localPy, indentR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Initial hairline stress fractures before first plate detaches
+      if (scene.cracks.length > 0) {
+        this.drawShellCracks(ctx, scene.cracks, layerIdx, peekColor, scene.pressPressure);
+      }
+      ctx.restore();
+
+      // Artisanal cellophane / frosted sachet wrap overlay (Video 2 boutique items)
+      if (layerIdx === 0 && def.pouchStyle && def.pouchStyle !== 'none') {
+        this.drawBoutiquePouchOverlay(ctx, def, rx, ry, 1, scene.elapsedMs);
+      }
+    } else {
+      // 2C. PROCEDURAL STUDIO FALLBACK (DIY custom recipes & nested inner layers)
+      if (nextLayer) {
+        ctx.save();
+        ctx.translate(0, Math.min(7, ry * 0.06));
+        ctx.scale(0.985, 0.985);
+        traceDessertPath(ctx, def.shape, rx, ry);
+        ctx.fillStyle = nextLayer.color;
+        ctx.fill();
+        ctx.strokeStyle = withAlpha(nextLayer.rimColor, 0.65);
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawShapeExteriorBack(ctx, def.shape, rx, ry, activeLayer, scene.elapsedMs, scene.faceMood);
+
+      ctx.save();
+      traceDessertPath(ctx, def.shape, rx, ry);
+      ctx.clip();
+
+      drawShapeDetails(
+        ctx,
+        def.shape,
+        rx,
+        ry,
+        activeLayer,
+        scene.faceMood,
+        scene.elapsedMs,
+        false,
+      );
+
+      if (localPx !== null && localPy !== null && scene.pressPressure > 0.01) {
+        const p = clamp(scene.pressPressure, 0, 1);
+        const indentR = Math.max(24, Math.min(rx, ry) * (0.34 + p * 0.24));
+        const dimple = ctx.createRadialGradient(localPx, localPy, 2, localPx, localPy, indentR);
+        dimple.addColorStop(0, withAlpha(shiftColor(activeLayer.rimColor, -0.4), 0.36 * p));
+        dimple.addColorStop(0.55, withAlpha(shiftColor(activeLayer.rimColor, -0.2), 0.14 * p));
+        dimple.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = dimple;
+        ctx.beginPath();
+        ctx.arc(localPx, localPy, indentR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (scene.cracks.length > 0) {
+        this.drawShellCracks(ctx, scene.cracks, layerIdx, peekColor, scene.pressPressure);
+      }
+      ctx.restore();
+
+      ctx.save();
+      traceDessertPath(ctx, def.shape, rx, ry);
+      ctx.strokeStyle = withAlpha(activeLayer.rimColor, 0.62);
       ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.restore();
+
+      drawShapeExteriorFront(ctx, def.shape, rx, ry, activeLayer, scene.elapsedMs, scene.faceMood);
     }
-
-    // 3. Exterior back 2.5D flourishes (galaxy back ring, ferrero gold cup back, clock feet)
-    drawShapeExteriorBack(ctx, def.shape, rx, ry, activeLayer, scene.elapsedMs, scene.faceMood);
-
-    // 4. Main clipped glossy shell body + live press indentation + hairline cracks
-    ctx.save();
-    traceDessertPath(ctx, def.shape, rx, ry);
-    ctx.clip();
-
-    drawShapeDetails(
-      ctx,
-      def.shape,
-      rx,
-      ry,
-      activeLayer,
-      scene.faceMood,
-      scene.elapsedMs,
-      def.kawaiiFace,
-    );
-
-    // Live tactile thumb press indentation shading under pointerPos
-    if (scene.pointerDown && scene.pointerPos && scene.pressPressure > 0.01) {
-      const localPx = (scene.pointerPos.x - cx) / scaleX;
-      const localPy = (scene.pointerPos.y - cy) / scaleY;
-      const p = clamp(scene.pressPressure, 0, 1);
-      const indentR = Math.max(24, Math.min(rx, ry) * (0.34 + p * 0.24));
-
-      const dimple = ctx.createRadialGradient(localPx, localPy, 2, localPx, localPy, indentR);
-      dimple.addColorStop(0, withAlpha(shiftColor(activeLayer.rimColor, -0.4), 0.38 * p));
-      dimple.addColorStop(0.55, withAlpha(shiftColor(activeLayer.rimColor, -0.2), 0.16 * p));
-      dimple.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = dimple;
-      ctx.beginPath();
-      ctx.arc(localPx, localPy, indentR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Subtle glossy stress rim right around thumb indentation
-      ctx.strokeStyle = `rgba(255, 255, 255, ${0.46 * p})`;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(localPx, localPy, indentR * 0.52, Math.PI * 0.9, Math.PI * 1.75);
-      ctx.stroke();
-    }
-
-    // Real-time glowing hairline cracks with dark fissure core, peek-through color, & glossy highlight edge!
-    if (scene.cracks.length > 0) {
-      this.drawShellCracks(ctx, scene.cracks, layerIdx, peekColor, scene.pressPressure);
-    }
-
-    ctx.restore();
-
-    // 5. Crisp boutique glossy outer contour rim stroke
-    ctx.save();
-    traceDessertPath(ctx, def.shape, rx, ry);
-    ctx.strokeStyle = withAlpha(activeLayer.rimColor, 0.8);
-    ctx.lineWidth = 2.1;
-    ctx.stroke();
-    ctx.restore();
-
-    // 6. Exterior front 2.5D flourishes (apple leaf+stem, peach leaves, ferrero cup, galaxy front ring, berries, bells)
-    drawShapeExteriorFront(ctx, def.shape, rx, ry, activeLayer, scene.elapsedMs, scene.faceMood);
 
     ctx.restore();
   }
 
   /**
-   * Renders tactile hairline cracks inside the clipped shell:
-   * - Glowing inner next-layer / core jam peek through deep cracks
-   * - Razor-sharp dark fissure core
-   * - Crisp white refraction highlight edge along every fracture segment
+   * Renders tactile hairline cracks inside the shell:
+   * - Subtle contrasting inner core peek widening under finger pressure
+   * - Crisp pale wax/sugar fractured bevel highlight
+   * - Sharp dark fissure core
    */
   private drawShellCracks(
     ctx: CanvasRenderingContext2D,
@@ -1264,48 +1855,40 @@ export class CanvasRenderer {
       const c = cracks[i];
       if (c.layerIndex !== activeLayerIndex) continue;
       const alpha = clamp(c.alpha, 0.1, 1);
-      const w = Math.max(0.75, c.width);
+      const w = Math.max(0.8, c.width);
 
-      // A. Next-layer / jam core peek glow widening under thumb pressure!
-      if (p > 0.22 || w > 1.55) {
-        ctx.strokeStyle = withAlpha(peekColor, alpha * (0.45 + p * 0.5));
-        ctx.lineWidth = w + 1.6 + p * 1.8;
+      // A. Next-layer / core flesh peek widening under thumb pressure
+      if (p > 0.2 || w > 1.5) {
+        ctx.strokeStyle = withAlpha(peekColor, alpha * (0.48 + p * 0.45));
+        ctx.lineWidth = w + 1.5 + p * 1.8;
         ctx.beginPath();
         ctx.moveTo(c.x1, c.y1);
         ctx.lineTo(c.x2, c.y2);
         ctx.stroke();
       }
 
-      // B. Bright glossy candy/wax fractured bevel highlight offset by (+1.1, +1.1)
-      ctx.strokeStyle = `rgba(255, 255, 255, ${0.86 * alpha})`;
-      ctx.lineWidth = Math.max(0.9, w * 0.72);
+      // B. Pale matte-white fractured wax bevel edge offset by (+1.1, +1.1)
+      ctx.strokeStyle = `rgba(250, 246, 238, ${0.88 * alpha})`;
+      ctx.lineWidth = Math.max(1.0, w * 0.8);
       ctx.beginPath();
       ctx.moveTo(c.x1 + 1.15, c.y1 + 1.15);
       ctx.lineTo(c.x2 + 1.15, c.y2 + 1.15);
       ctx.stroke();
 
       // C. Crisp dark fissure core
-      ctx.strokeStyle = `rgba(54, 28, 38, ${0.82 * alpha})`;
+      ctx.strokeStyle = `rgba(26, 20, 24, ${0.84 * alpha})`;
       ctx.lineWidth = w;
       ctx.beginPath();
       ctx.moveTo(c.x1, c.y1);
       ctx.lineTo(c.x2, c.y2);
       ctx.stroke();
-
-      // D. Tiny stress spark dot at crack root when nearing burst threshold
-      if (p > 0.65 && i % 4 === 0) {
-        ctx.fillStyle = `rgba(255, 252, 224, ${(p - 0.65) * 2.4 * alpha})`;
-        ctx.beginPath();
-        ctx.arc(c.x1, c.y1, 2.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
     }
     ctx.restore();
   }
 
   /**
-   * Draws a delicate frosted-candy circular progress arc near the pointer when
-   * squeezing, blooming into sparkling white-gold ticks right before shattering!
+   * Draws a refined minimalist frosted circular pressure gauge around the finger
+   * while squeezing (adapts seamlessly to dark slate & light cream studio themes).
    */
   private drawPressureRing(
     ctx: CanvasRenderingContext2D,
@@ -1314,65 +1897,50 @@ export class CanvasRenderer {
     fallbackCy: number,
     rx: number,
     ry: number,
+    theme: StudioTheme,
   ): void {
     const p = clamp(scene.pressPressure, 0, 1);
     const px = scene.pointerPos ? scene.pointerPos.x : fallbackCx;
     const py = scene.pointerPos ? scene.pointerPos.y : fallbackCy;
-    const radius = scene.pointerPos ? 34 + p * 6 : Math.max(rx, ry) * 1.12;
+    const radius = scene.pointerPos ? 32 + p * 5 : Math.max(rx, ry) * 1.08;
 
     ctx.save();
     ctx.translate(px, py);
 
-    // Subtle frosted cream track
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.56)';
-    ctx.lineWidth = 5;
+    // Subtle frosted track
+    ctx.strokeStyle = theme === 'slate' ? 'rgba(255, 255, 255, 0.22)' : 'rgba(42, 36, 32, 0.16)';
+    ctx.lineWidth = 3.2;
     ctx.beginPath();
     ctx.arc(0, 0, radius, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Candy dopamine progress arc
+    // Champagne-gold to berry-rose studio tension arc
     const startA = -Math.PI * 0.5;
     const endA = startA + Math.PI * 2 * p;
     const arcGrad = ctx.createLinearGradient(-radius, -radius, radius, radius);
     if (p < 0.72) {
-      arcGrad.addColorStop(0, '#FF8AB5');
-      arcGrad.addColorStop(0.5, '#FFB86C');
-      arcGrad.addColorStop(1, '#FFE066');
+      arcGrad.addColorStop(0, '#E8C589');
+      arcGrad.addColorStop(1, '#E2849F');
     } else {
-      arcGrad.addColorStop(0, '#FF4D8D');
-      arcGrad.addColorStop(0.5, '#FFD644');
-      arcGrad.addColorStop(1, '#FFFDF0');
+      arcGrad.addColorStop(0, '#F5D89B');
+      arcGrad.addColorStop(0.55, '#EB6E92');
+      arcGrad.addColorStop(1, '#FFF9EC');
     }
     ctx.strokeStyle = arcGrad;
-    ctx.lineWidth = 4.6;
+    ctx.lineWidth = 3.4;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.arc(0, 0, radius, startA, endA);
     ctx.stroke();
 
-    // White-gold sparkling bloom at arc tip & bursting micro-sparks near break (>0.72)
+    // Crisp luminous dot at arc tip
     const tipX = Math.cos(endA) * radius;
     const tipY = Math.sin(endA) * radius;
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = '#FFFDF8';
     ctx.beginPath();
-    ctx.arc(tipX, tipY, 3.6 + p * 2.2, 0, Math.PI * 2);
+    ctx.arc(tipX, tipY, 2.8 + p * 1.6, 0, Math.PI * 2);
     ctx.fill();
 
-    if (p > 0.72) {
-      const intensity = (p - 0.72) / 0.28;
-      const sparkCount = 6;
-      for (let i = 0; i < sparkCount; i++) {
-        const a = endA + (i / sparkCount) * Math.PI * 2 + scene.elapsedMs * 0.012;
-        const dist = radius + 6 + intensity * 12 * ((i % 2) * 0.5 + 0.5);
-        drawStar4(
-          ctx,
-          Math.cos(a) * dist,
-          Math.sin(a) * dist,
-          3.5 + intensity * 4.5,
-          i % 2 === 0 ? '#FFF9C4' : '#FFD1E8',
-        );
-      }
-    }
     ctx.restore();
   }
 
@@ -1537,15 +2105,16 @@ export class CanvasRenderer {
   }
 
   /**
-   * Renders 2.5D shell shards (either settled flat on the mat or flying & tumbling
-   * in mid-air with simulated 3D tilt squash, visible wax/candy edge thickness bevel,
-   * glossy light-catching sheen, and dynamic height drop shadow).
+   * Renders 2.5D shell shards (either settled flat on the studio table or flying & tumbling
+   * in mid-air with simulated 3D tilt squash, visible pale fractured wax thickness bevel,
+   * photorealistic sprite UV texture mapping, and dynamic height drop shadow).
    */
   private drawShards(
     ctx: CanvasRenderingContext2D,
     shards: ShardPolygon[],
     settledOnly: boolean,
     elapsedMs: number,
+    theme: StudioTheme,
   ): void {
     if (shards.length === 0) return;
 
@@ -1561,9 +2130,14 @@ export class CanvasRenderer {
       const squashY = settledOnly ? 1 : (tiltCos >= 0 ? 1 : -1) * Math.max(0.18, Math.abs(tiltCos));
       const isUnderside = !settledOnly && tiltCos < 0;
 
-      // Simulated height above studio mat for dynamic drop shadow
+      // Simulated height above studio table for dynamic drop shadow
       const speed = Math.hypot(s.vx, s.vy);
       const lift = settledOnly ? 2.5 : clamp(5 + Math.abs(tiltSin) * 14 + speed * 0.028, 4, 28);
+
+      const bundle =
+        s.spriteUrl && s.sourceCentroid && s.sourceRx && s.sourceRy
+          ? getSquishySpriteBundle(s.spriteUrl)
+          : null;
 
       const tracePoly = () => {
         ctx.beginPath();
@@ -1574,16 +2148,106 @@ export class CanvasRenderer {
         ctx.closePath();
       };
 
+      const bevelDepth = settledOnly ? 2.6 : 2.8 + Math.abs(tiltSin) * 3.8;
+      const bevelDir = tiltSin >= 0 ? 1 : -1;
+
       ctx.save();
       ctx.globalAlpha = clamp(s.alpha, 0, 1);
 
-      // 1. Drop shadow offset by simulated height above mat
+      if (bundle && s.sourceCentroid && s.sourceRx && s.sourceRy) {
+        const spX = -s.sourceCentroid.x - s.sourceRx * SPRITE_DRAW_SCALE;
+        const spY = -s.sourceCentroid.y - s.sourceRy * SPRITE_DRAW_SCALE;
+        const spW = s.sourceRx * 2 * SPRITE_DRAW_SCALE;
+        const spH = s.sourceRy * 2 * SPRITE_DRAW_SCALE;
+
+        // 1. Pixel-exact drop shadow on studio tabletop (zero empty square corners!)
+        if (bundle.shadow) {
+          ctx.save();
+          ctx.translate(s.x + lift * 0.36, s.y + lift * 0.72);
+          ctx.rotate(s.angle);
+          ctx.scale(sc, sc * Math.max(0.28, Math.abs(squashY)));
+          tracePoly();
+          ctx.clip();
+          ctx.globalAlpha *= theme === 'slate' ? (settledOnly ? 0.44 : 0.3) : (settledOnly ? 0.2 : 0.14);
+          ctx.drawImage(bundle.shadow, spX, spY, spW, spH);
+          ctx.restore();
+        }
+
+        // 2. Main textured 2.5D shard body
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate(s.angle);
+        ctx.scale(sc, sc * squashY);
+
+        // Thick creamy fractured wax/candy 3D edge bevel (gently shaded so it never looks like flat white paper)
+        if (bundle.waxBevel) {
+          ctx.save();
+          ctx.translate(0, bevelDir * bevelDepth);
+          tracePoly();
+          ctx.clip();
+          ctx.globalAlpha *= 0.86;
+          ctx.drawImage(bundle.waxBevel, spX, spY, spW, spH);
+          if (bundle.shadow && bevelDir > 0) {
+            ctx.globalAlpha *= 0.24;
+            ctx.drawImage(bundle.shadow, spX, spY, spW, spH);
+          }
+          ctx.restore();
+        }
+
+        // Textured top crust face (or translucent creamy-tinted 3D-shaded wax underside when flipped mid-air!)
+        ctx.save();
+        tracePoly();
+        ctx.clip();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bundle.image, spX, spY, spW, spH);
+
+        if (isUnderside && bundle.waxBevel) {
+          // Translucent pale-ivory dipped wax inner surface allowing subtle outer pigment bleed-through
+          ctx.save();
+          ctx.globalAlpha *= 0.56;
+          ctx.drawImage(bundle.waxBevel, spX, spY, spW, spH);
+          ctx.restore();
+
+          if (bundle.shadow) {
+            ctx.save();
+            ctx.globalAlpha *= clamp(0.14 + Math.abs(tiltSin) * 0.18, 0.14, 0.34);
+            ctx.drawImage(bundle.shadow, spX, spY, spW, spH);
+            ctx.restore();
+          }
+        } else if (!settledOnly && bundle.waxBevel) {
+          // Alpha-exact studio catchlight shimmer locked strictly inside the real fruit silhouette
+          const glossBoost = s.material === 'ice' || s.material === 'sugar' ? 0.24 : 0.12;
+          const glint = clamp(Math.abs(Math.sin(s.tilt * 2 + elapsedMs * 0.002)) * glossBoost, 0, 0.24);
+          if (glint > 0.02) {
+            ctx.save();
+            ctx.globalAlpha *= glint;
+            ctx.drawImage(bundle.waxBevel, spX, spY, spW, spH);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+
+        ctx.restore();
+        ctx.restore();
+        continue;
+      }
+
+      // Procedural fallback for DIY / nested inner-layer / fever mini-candy shards
+      // 1. Drop shadow offset by simulated height above table
       ctx.save();
       ctx.translate(s.x + lift * 0.36, s.y + lift * 0.72);
       ctx.rotate(s.angle);
       ctx.scale(sc, sc * Math.max(0.28, Math.abs(squashY)));
       tracePoly();
-      ctx.fillStyle = settledOnly ? 'rgba(148, 98, 114, 0.2)' : 'rgba(148, 98, 114, 0.14)';
+      ctx.fillStyle =
+        theme === 'slate'
+          ? settledOnly
+            ? 'rgba(0, 0, 0, 0.42)'
+            : 'rgba(0, 0, 0, 0.28)'
+          : settledOnly
+            ? 'rgba(66, 54, 46, 0.18)'
+            : 'rgba(66, 54, 46, 0.12)';
       ctx.fill();
       ctx.restore();
 
@@ -1593,20 +2257,18 @@ export class CanvasRenderer {
       ctx.rotate(s.angle);
       ctx.scale(sc, sc * squashY);
 
-      // Visible wax/candy/chocolate 3D thickness edge bevel!
-      const bevelDepth = settledOnly ? 2.4 : 2.6 + Math.abs(tiltSin) * 3.8;
-      const bevelDir = tiltSin >= 0 ? 1 : -1;
+      // Visible pale creamy fractured wax 3D thickness edge bevel!
       ctx.save();
       ctx.translate(0, bevelDir * bevelDepth);
       tracePoly();
-      ctx.fillStyle = shiftColor(s.rimColor, -0.14);
+      ctx.fillStyle = shiftColor(s.highlightColor, 0.52);
       ctx.fill();
       ctx.restore();
 
-      // Shard face (slightly warmer/creamy underside when flipped upside-down in mid-air!)
+      // Shard face (warmer creamy underside when flipped upside-down in mid-air!)
       tracePoly();
-      const faceBase = isUnderside ? shiftColor(s.highlightColor, 0.32) : s.color;
-      const faceHi = isUnderside ? '#FFFDF8' : s.highlightColor;
+      const faceBase = isUnderside ? shiftColor(s.highlightColor, 0.38) : s.color;
+      const faceHi = isUnderside ? '#FAF6EE' : s.highlightColor;
       const fg = ctx.createLinearGradient(-16, -16, 16, 16);
       fg.addColorStop(0, faceHi);
       fg.addColorStop(0.55, faceBase);
@@ -1616,16 +2278,16 @@ export class CanvasRenderer {
 
       // Crisp broken wax/sugar facet rim stroke
       ctx.strokeStyle = isUnderside
-        ? 'rgba(255, 255, 255, 0.78)'
-        : withAlpha(shiftColor(s.rimColor, -0.12), 0.72);
-      ctx.lineWidth = 1.2;
+        ? 'rgba(255, 255, 255, 0.72)'
+        : 'rgba(250, 246, 238, 0.52)';
+      ctx.lineWidth = 1.1;
       ctx.stroke();
 
-      // Studio light glint flashing across tumbling glossy candy/ice/sugar shards!
-      const glossBoost = s.material === 'ice' || s.material === 'sugar' ? 0.65 : 0.38;
+      // Studio light glint flashing across tumbling glossy candy/ice/sugar shards
+      const glossBoost = s.material === 'ice' || s.material === 'sugar' ? 0.55 : 0.3;
       const glint = settledOnly
-        ? 0.24
-        : clamp(Math.abs(Math.sin(s.tilt * 2 + elapsedMs * 0.002)) * glossBoost, 0.12, 0.72);
+        ? 0.18
+        : clamp(Math.abs(Math.sin(s.tilt * 2 + elapsedMs * 0.002)) * glossBoost, 0.1, 0.6);
       ctx.fillStyle = `rgba(255, 255, 255, ${glint})`;
       ctx.beginPath();
       ctx.moveTo(s.points[0].x * 0.75, s.points[0].y * 0.75);
@@ -2003,64 +2665,63 @@ export class CanvasRenderer {
   }
 
   /**
-   * Renders an authentic tilted boutique Japanese-bakery rubber stamp imprint
-   * on the studio mat corner (`夯爆了!`, `顶级!`, `人上人`, `NPC`).
+   * Renders an authentic tilted Japanese artisanal ink-seal rating stamp
+   * on the studio corner (`夯爆了!`, `顶级!`, `人上人`, `NPC`).
    */
-  private drawStampImprint(ctx: CanvasRenderingContext2D, stamp: StampImprint): void {
+  private drawStampImprint(
+    ctx: CanvasRenderingContext2D,
+    stamp: StampImprint,
+    theme: StudioTheme,
+  ): void {
     const sc = Math.max(0.2, safeNum(stamp.scale, 1));
     ctx.save();
     ctx.translate(stamp.x, stamp.y);
     ctx.rotate(stamp.rotation);
     ctx.scale(sc, sc);
 
-    const ink = stamp.color || '#E8385E';
-    const w = 124;
-    const h = 58;
+    const ink = stamp.color || '#E85A7C';
+    const w = 122;
+    const h = 54;
 
-    // Subtle soft cream ink-paper backing so the stamp reads crisply on any mess
-    traceRoundedRect(ctx, -w * 0.5, -h * 0.5, w, h, 14);
-    ctx.fillStyle = 'rgba(255, 250, 246, 0.82)';
+    // Translucent parchment / charcoal wax seal backing so ink reads sharply on any theme
+    traceRoundedRect(ctx, -w * 0.5, -h * 0.5, w, h, 10);
+    ctx.fillStyle = theme === 'slate' ? 'rgba(22, 24, 30, 0.86)' : 'rgba(255, 252, 246, 0.9)';
     ctx.fill();
 
-    // Outer thick hand-stamped seal border
-    ctx.strokeStyle = withAlpha(ink, 0.88);
-    ctx.lineWidth = 3.8;
+    // Outer crisp artisanal rubber seal border
+    ctx.strokeStyle = withAlpha(ink, 0.9);
+    ctx.lineWidth = 3.0;
     ctx.stroke();
 
-    // Inner dashed boutique bakery seal frame
-    traceRoundedRect(ctx, -w * 0.5 + 5.5, -h * 0.5 + 5.5, w - 11, h - 11, 10);
-    ctx.setLineDash([5, 3]);
-    ctx.strokeStyle = withAlpha(ink, 0.65);
-    ctx.lineWidth = 1.5;
+    // Inner hairline seal frame
+    traceRoundedRect(ctx, -w * 0.5 + 5, -h * 0.5 + 5, w - 10, h - 10, 7);
+    ctx.strokeStyle = withAlpha(ink, 0.5);
+    ctx.lineWidth = 1.1;
     ctx.stroke();
-    ctx.setLineDash([]);
 
-    // Cute side stars on the seal
-    drawStar5(ctx, -w * 0.5 + 16, 0, 5.5, withAlpha(ink, 0.82));
-    drawStar5(ctx, w * 0.5 - 16, 0, 5.5, withAlpha(ink, 0.82));
+    // Subtle diamond/star corner accents
+    drawStar5(ctx, -w * 0.5 + 15, 0, 4.5, withAlpha(ink, 0.8));
+    drawStar5(ctx, w * 0.5 - 15, 0, 4.5, withAlpha(ink, 0.8));
 
-    // Bold punchy Japanese/Chinese stamp label
-    ctx.fillStyle = withAlpha(ink, 0.92);
-    ctx.font = '900 21px "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", system-ui, sans-serif';
+    // Crisp editorial seal typography
+    ctx.fillStyle = theme === 'slate' ? shiftColor(ink, 0.25) : withAlpha(ink, 0.95);
+    ctx.font = '800 19px "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(stamp.label, 0, 1);
-
-    // Tiny subtle rubber-stamp ink speckles for tactile authenticity
-    ctx.fillStyle = 'rgba(255, 248, 244, 0.42)';
-    for (let i = 0; i < 8; i++) {
-      const gx = -w * 0.4 + ((i * 29) % Math.round(w * 0.8));
-      const gy = -h * 0.32 + ((i * 19) % Math.round(h * 0.64));
-      ctx.fillRect(gx, gy, 2.2, 1.4);
-    }
 
     ctx.restore();
   }
 
   /**
-   * Renders crisp sticker-outlined dopamine floating callouts ("嘎嘣!", "连脆 x3!", etc.).
+   * Renders refined, high-contrast studio floating callouts ("咔嚓!", "啪嚓!", etc.)
+   * adapted cleanly to dark slate and light cream tabletops.
    */
-  private drawFloatingCallouts(ctx: CanvasRenderingContext2D, callouts: FloatingCallout[]): void {
+  private drawFloatingCallouts(
+    ctx: CanvasRenderingContext2D,
+    callouts: FloatingCallout[],
+    theme: StudioTheme,
+  ): void {
     for (let i = 0; i < callouts.length; i++) {
       const c = callouts[i];
       if (c.alpha <= 0.01 || !c.text) continue;
@@ -2071,23 +2732,37 @@ export class CanvasRenderer {
       ctx.scale(sc, sc);
       ctx.globalAlpha = clamp(c.alpha, 0, 1);
 
-      ctx.font = '900 22px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+      ctx.font = '700 18px "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineJoin = 'round';
 
-      // Thick creamy-white die-cut sticker outline + soft drop shadow
-      ctx.save();
-      ctx.shadowColor = 'rgba(138, 78, 102, 0.25)';
-      ctx.shadowBlur = 8;
-      ctx.shadowOffsetY = 3;
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 6;
-      ctx.strokeText(c.text, 0, 0);
-      ctx.restore();
+      if (theme === 'slate') {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
+        ctx.strokeStyle = 'rgba(16, 18, 22, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.strokeText(c.text, 0, 0);
+        ctx.restore();
 
-      ctx.fillStyle = c.color || '#FF5588';
-      ctx.fillText(c.text, 0, 0);
+        // Brighten saturated/dark callout hues so they glow crisply against dark slate
+        ctx.fillStyle = shiftColor(c.color || '#F2C98A', 0.34);
+        ctx.fillText(c.text, 0, 0);
+      } else {
+        ctx.save();
+        ctx.shadowColor = 'rgba(42, 34, 28, 0.16)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetY = 2;
+        ctx.strokeStyle = 'rgba(255, 253, 248, 0.95)';
+        ctx.lineWidth = 4.5;
+        ctx.strokeText(c.text, 0, 0);
+        ctx.restore();
+
+        ctx.fillStyle = shiftColor(c.color || '#C85A74', -0.15);
+        ctx.fillText(c.text, 0, 0);
+      }
 
       ctx.restore();
     }
@@ -2176,13 +2851,14 @@ export class CanvasRenderer {
   }
 
   /**
-   * Renders the glossy pastel-mint & cream silicone candy squeegee sweeping smoothly
-   * left-to-right across the studio desk with a foamy sparkle trail!
+   * Renders a sleek matte architectural studio silicone scraper sweeping cleanly
+   * left-to-right across the tabletop to clear crumbs and goo.
    */
   private drawCandySqueegee(
     ctx: CanvasRenderingContext2D,
     squeegee: SqueegeeState,
     elapsedMs: number,
+    theme: StudioTheme,
   ): void {
     const progress = clamp(squeegee.progress, 0, 1);
     const w = this.width;
@@ -2191,86 +2867,74 @@ export class CanvasRenderer {
 
     ctx.save();
 
-    // 1. Freshly wiped clean sparkling sheen trail immediately behind the blade
+    // 1. Freshly wiped clean specular trail immediately behind the blade
     const trailW = Math.min(130, w * 0.26);
     const cleanTrail = ctx.createLinearGradient(sweepX - trailW, 0, sweepX, 0);
     cleanTrail.addColorStop(0, 'rgba(255, 255, 255, 0)');
-    cleanTrail.addColorStop(0.7, 'rgba(232, 255, 248, 0.34)');
-    cleanTrail.addColorStop(1, 'rgba(255, 255, 255, 0.65)');
+    cleanTrail.addColorStop(0.7, theme === 'slate' ? 'rgba(255, 252, 244, 0.08)' : 'rgba(255, 255, 255, 0.28)');
+    cleanTrail.addColorStop(1, theme === 'slate' ? 'rgba(255, 252, 244, 0.2)' : 'rgba(255, 255, 255, 0.52)');
     ctx.fillStyle = cleanTrail;
     ctx.fillRect(sweepX - trailW, 0, trailW, h);
 
-    // 2. Foamy pastel-cream & mint bubble-sparkle trail ahead & behind blade edge
-    const bubbleCount = 16;
-    for (let i = 0; i < bubbleCount; i++) {
-      const frac = (i + 0.5) / bubbleCount;
+    // 2. Subtle frosted shimmer micro-specks along wiper edge
+    const speckCount = 12;
+    for (let i = 0; i < speckCount; i++) {
+      const frac = (i + 0.5) / speckCount;
       const by = frac * h + Math.sin(elapsedMs * 0.012 + i * 1.9) * 8;
-      const bx = sweepX + 12 + Math.cos(i * 2.7 + elapsedMs * 0.01) * 10;
-      const br = 4.5 + (i % 4) * 2.5;
+      const bx = sweepX + 10 + Math.cos(i * 2.7 + elapsedMs * 0.01) * 7;
+      const br = 2.5 + (i % 3) * 1.4;
 
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 255, 255, 0.85)' : 'rgba(182, 245, 228, 0.78)';
+      ctx.fillStyle = theme === 'slate' ? 'rgba(232, 214, 184, 0.45)' : 'rgba(255, 255, 255, 0.72)';
       ctx.beginPath();
       ctx.arc(bx, by, br, 0, Math.PI * 2);
       ctx.fill();
-
-      if (i % 3 === 0) {
-        drawStar4(
-          ctx,
-          sweepX - 18 - (i % 4) * 16,
-          by + Math.sin(elapsedMs * 0.01 + i) * 6,
-          5.5,
-          '#FFFCE0',
-        );
-      }
     }
 
-    // 3. Soft shadow cast by silicone scraper on the marble mat
+    // 3. Soft shadow cast by silicone scraper on the studio stone
     const topY = Math.max(10, h * 0.035);
     const botY = Math.min(h - 10, h * 0.965);
     const bladeH = Math.max(60, botY - topY);
 
-    ctx.fillStyle = 'rgba(116, 152, 146, 0.22)';
-    traceRoundedRect(ctx, sweepX - 10, topY + 6, 36, bladeH, 16);
+    ctx.fillStyle = theme === 'slate' ? 'rgba(0, 0, 0, 0.42)' : 'rgba(42, 36, 32, 0.16)';
+    traceRoundedRect(ctx, sweepX - 10, topY + 6, 34, bladeH, 14);
     ctx.fill();
 
-    // 4. Flexible white-cream beveled silicone wiper lip leading right
-    const lipGrad = ctx.createLinearGradient(sweepX, 0, sweepX + 18, 0);
-    lipGrad.addColorStop(0, '#E3FAF2');
-    lipGrad.addColorStop(0.65, '#FFFFFF');
-    lipGrad.addColorStop(1, '#CCF2E6');
+    // 4. Translucent frosted silicone wiper lip leading right
+    const lipGrad = ctx.createLinearGradient(sweepX, 0, sweepX + 16, 0);
+    lipGrad.addColorStop(0, 'rgba(238, 234, 226, 0.9)');
+    lipGrad.addColorStop(0.65, 'rgba(255, 253, 248, 0.96)');
+    lipGrad.addColorStop(1, 'rgba(220, 214, 204, 0.85)');
     ctx.fillStyle = lipGrad;
-    traceRoundedRect(ctx, sweepX - 2, topY + 6, 20, bladeH - 12, 8);
+    traceRoundedRect(ctx, sweepX - 2, topY + 6, 18, bladeH - 12, 7);
     ctx.fill();
 
-    // 5. Glossy pastel-mint & cream ergonomic scraper body
-    const bodyW = 26;
+    // 5. Brushed anodized aluminum & champagne-trim studio scraper handle
+    const bodyW = 24;
     const bodyGrad = ctx.createLinearGradient(sweepX - bodyW + 4, 0, sweepX + 6, 0);
-    bodyGrad.addColorStop(0, '#72D9BD');
-    bodyGrad.addColorStop(0.35, '#A6F0DA');
-    bodyGrad.addColorStop(0.75, '#7DE0C6');
-    bodyGrad.addColorStop(1, '#58C4A8');
+    if (theme === 'slate') {
+      bodyGrad.addColorStop(0, '#3C3F48');
+      bodyGrad.addColorStop(0.4, '#565A66');
+      bodyGrad.addColorStop(0.8, '#383B44');
+      bodyGrad.addColorStop(1, '#2B2E36');
+    } else {
+      bodyGrad.addColorStop(0, '#D8CFC2');
+      bodyGrad.addColorStop(0.4, '#F0EAE0');
+      bodyGrad.addColorStop(0.8, '#CFC5B7');
+      bodyGrad.addColorStop(1, '#B8ADA0');
+    }
     ctx.fillStyle = bodyGrad;
-    traceRoundedRect(ctx, sweepX - bodyW + 4, topY, bodyW, bladeH, 13);
+    traceRoundedRect(ctx, sweepX - bodyW + 4, topY, bodyW, bladeH, 12);
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = theme === 'slate' ? 'rgba(255, 255, 255, 0.24)' : 'rgba(255, 255, 255, 0.78)';
+    ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Glossy specular strip running vertically down the silicone mint grip
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
-    traceRoundedRect(ctx, sweepX - bodyW + 10, topY + 14, 5.5, bladeH - 28, 3);
-    ctx.fill();
-
-    // Cute cream-pink handle emblem at vertical midpoint
+    // Subtle champagne metallic accent bead at vertical midpoint
     const midY = (topY + botY) * 0.5;
-    ctx.fillStyle = '#FFF7F2';
+    ctx.fillStyle = '#D6AE68';
     ctx.beginPath();
-    ctx.arc(sweepX - bodyW * 0.5 + 4, midY, 10, 0, Math.PI * 2);
+    ctx.arc(sweepX - bodyW * 0.5 + 4, midY, 4.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#FF9EBA';
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-    drawStar4(ctx, sweepX - bodyW * 0.5 + 4, midY, 5.2, '#FF7DA5');
 
     ctx.restore();
   }

@@ -1,7 +1,9 @@
 import { asmrAudio } from './audio/asmrAudio';
 import { danmakuDirector } from './config/danmaku';
+import { SQUISHY_CATALOG } from './config/squishyCatalog';
 import { SquishyGameEngine } from './engine/gameState';
 import { CanvasRenderer } from './render/canvasRenderer';
+import { preloadSquishySprites } from './render/spriteCache';
 import { StudioUI } from './ui/studioUi';
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -13,6 +15,9 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 function bootstrapStudio(): () => void {
   const root = document.getElementById('app') ?? document.body;
+
+  // Warm browser image cache & silhouette masks for all 24 studio macro renders
+  preloadSquishySprites(SQUISHY_CATALOG.map((item) => item.spriteUrl));
 
   let engine!: SquishyGameEngine;
   let ui!: StudioUI;
@@ -56,6 +61,10 @@ function bootstrapStudio(): () => void {
     },
     onToggleZen: () => {
       engine.toggleZen();
+      syncHud();
+    },
+    onToggleTheme: () => {
+      engine.toggleTheme();
       syncHud();
     },
     onTriggerFever: () => {
@@ -118,7 +127,7 @@ function bootstrapStudio(): () => void {
     engine.emitWelcomeDanmaku();
   }, 360);
 
-  // ResizeObserver + window resize fallback
+  // ResizeObserver + window resize & orientationchange fallback
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
@@ -127,6 +136,35 @@ function bootstrapStudio(): () => void {
     resizeObserver.observe(canvas);
   }
   window.addEventListener('resize', handleResize);
+  window.addEventListener('orientationchange', handleResize);
+
+  // Unlock Web Audio & iOS 'playback' AudioSession across all reliable mobile/desktop gestures.
+  // iOS Safari, Chrome iOS (WKWebView) & WeChat WebView often require touchend / click / touchstart;
+  // pointerdown alone is frequently ignored or left suspended.
+  const unlockOnGesture = (): void => {
+    asmrAudio.unlock();
+  };
+  const unlockEvents = [
+    'touchstart',
+    'touchend',
+    'pointerdown',
+    'pointerup',
+    'click',
+    'keydown',
+  ] as const;
+  for (const evt of unlockEvents) {
+    window.addEventListener(evt, unlockOnGesture, { capture: true, passive: true });
+  }
+  document.addEventListener('WeixinJSBridgeReady', unlockOnGesture);
+
+  const handleVisibilityChange = (): void => {
+    asmrAudio.handleVisibilityChange(document.hidden);
+  };
+  const handlePageShow = (): void => {
+    asmrAudio.handleVisibilityChange(false);
+  };
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('pageshow', handlePageShow);
 
   // Tactile Pointer & Touch Wiring (with pointer capture for smooth drag/knead)
   let activePointerId: number | null = null;
@@ -143,6 +181,7 @@ function bootstrapStudio(): () => void {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (activePointerId !== null && activePointerId !== e.pointerId) return;
 
+    asmrAudio.unlock();
     activePointerId = e.pointerId;
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -165,6 +204,7 @@ function bootstrapStudio(): () => void {
     if (activePointerId !== null && e.pointerId !== activePointerId) return;
     activePointerId = null;
 
+    asmrAudio.unlock();
     try {
       if (canvas.hasPointerCapture?.(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId);
@@ -280,6 +320,10 @@ function bootstrapStudio(): () => void {
         engine.toggleZen();
         syncHud();
         break;
+      case 'KeyT':
+        engine.toggleTheme();
+        syncHud();
+        break;
     }
   };
 
@@ -316,6 +360,13 @@ function bootstrapStudio(): () => void {
     window.cancelAnimationFrame(rafId);
     resizeObserver?.disconnect();
     window.removeEventListener('resize', handleResize);
+    window.removeEventListener('orientationchange', handleResize);
+    for (const evt of unlockEvents) {
+      window.removeEventListener(evt, unlockOnGesture, { capture: true });
+    }
+    document.removeEventListener('WeixinJSBridgeReady', unlockOnGesture);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('pageshow', handlePageShow);
     canvas.removeEventListener('pointerdown', onPointerDown);
     canvas.removeEventListener('pointermove', onPointerMove);
     canvas.removeEventListener('pointerup', onPointerUp);

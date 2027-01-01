@@ -63,7 +63,7 @@ function holdCenterUntil(
 }
 
 describe('SquishyGameEngine', () => {
-  it('boots immediately with iconic butter_stick ready to play on desktop and mobile layouts', () => {
+  it('boots immediately with iconic blueberry_mousse ready to play on desktop and mobile layouts', () => {
     const storage = new MemoryStorage();
     const engine = new SquishyGameEngine({
       width: 1280,
@@ -77,7 +77,8 @@ describe('SquishyGameEngine', () => {
     const hud = engine.getHudSnapshot();
     const scene = engine.getRenderSnapshot();
 
-    expect(hud.activeDef.id).toBe('butter_stick');
+    expect(hud.activeDef.id).toBe('blueberry_mousse');
+    expect(hud.studioTheme).toBe('slate');
     expect(hud.phase).toBe('intact');
     expect(hud.trayDefs).toHaveLength(4);
     expect(hud.selectedTrayIndex).toBe(0);
@@ -85,6 +86,7 @@ describe('SquishyGameEngine', () => {
     expect(hud.unlockedCount).toBe(0);
     expect(hud.totalCatalogCount).toBe(24);
     expect(scene.softbody.nodes.length).toBeGreaterThanOrEqual(16);
+    expect(scene.shellPlates.length).toBeGreaterThanOrEqual(12);
 
     // Responsive check on mobile portrait 390x844
     engine.resize(390, 844);
@@ -204,7 +206,7 @@ describe('SquishyGameEngine', () => {
     const parsed = JSON.parse(savedRaw as string) as {
       records: Record<string, { count: number }>;
     };
-    expect(parsed.records['butter_stick']?.count).toBe(1);
+    expect(parsed.records['blueberry_mousse']?.count).toBe(1);
   });
 
   it('peels multi-layer squishies (macaron 3 layers & matryoshka 5 layers) layer by layer before revealing core', () => {
@@ -598,7 +600,7 @@ describe('SquishyGameEngine', () => {
     });
     expect(restored.getUnlockedCount()).toBe(1);
     expect(restored.getHudSnapshot().totalSmashed).toBe(1);
-    expect(restored.getCollectionRecords()['butter_stick']?.rating).toBe('top');
+    expect(restored.getCollectionRecords()['blueberry_mousse']?.rating).toBe('top');
 
     // DIY Smash with Golden Tycoon secret combo mutation!
     const secretRecipe: DiyRecipe = {
@@ -715,5 +717,67 @@ describe('SquishyGameEngine', () => {
     expect(engine.getHudSnapshot().feverActive).toBe(false);
     expect(engine.getRenderSnapshot().feverCandies).toHaveLength(0);
     expect(engine.getHudSnapshot().activeDef.id).toBe('apple');
+  });
+
+  it('cracks and detaches shell plates piece-by-piece on short press, tap, and drag, marbles core while kneading, and toggles studio theme', () => {
+    const audio = createSilentAudio();
+    const partialCrackSpy = vi.spyOn(audio, 'playPartialCrack');
+
+    const engine = new SquishyGameEngine({
+      width: 1280,
+      height: 800,
+      audio,
+      danmaku: new DanmakuDirector(),
+      storage: new MemoryStorage(),
+      rng: createSeededRng(2027),
+    });
+
+    // 1. Toggle studio theme between slate and cream
+    expect(engine.getHudSnapshot().studioTheme).toBe('slate');
+    expect(engine.toggleTheme()).toBe('cream');
+    expect(engine.getRenderSnapshot().studioTheme).toBe('cream');
+    expect(engine.toggleTheme()).toBe('slate');
+
+    const center = engine.getActiveCenter();
+
+    // 2. Short press chips off first 2 Voronoi shell plates while leaving the rest partially intact!
+    engine.onPointerDown(center.x - 15, center.y - 10);
+    stepFrames(engine, 0.3, 0.02);
+    engine.onPointerUp(center.x - 15, center.y - 10);
+
+    const afterFirstChip = engine.getRenderSnapshot();
+    expect(afterFirstChip.phase).toBe('cracking');
+    expect(afterFirstChip.brokenShellRatio).toBeGreaterThan(0);
+    expect(afterFirstChip.brokenShellRatio).toBeLessThan(1);
+    expect(afterFirstChip.shards.length).toBeGreaterThanOrEqual(1);
+    expect(afterFirstChip.shards[0].spriteUrl).toContain('blueberry_mousse.webp');
+    expect(afterFirstChip.shellPlates.some((p) => p.broken)).toBe(true);
+    expect(afterFirstChip.shellPlates.some((p) => !p.broken && p.cracked)).toBe(true);
+    expect(partialCrackSpy).toHaveBeenCalled();
+
+    // 3. Quick tap after first break immediately chips off more plates right where tapped!
+    const ratioBeforeTap = afterFirstChip.brokenShellRatio;
+    engine.onPointerDown(center.x + 28, center.y + 18);
+    engine.onPointerUp(center.x + 28, center.y + 18);
+    expect(engine.getRenderSnapshot().brokenShellRatio).toBeGreaterThan(ratioBeforeTap);
+
+    // 4. Dragging across remaining shell peels more plates until final shatter
+    engine.onPointerDown(center.x - 50, center.y);
+    for (let step = 1; step <= 14 && engine.getHudSnapshot().phase !== 'shattered'; step++) {
+      engine.onPointerMove(center.x - 50 + step * 10, center.y + Math.sin(step) * 28);
+      engine.update(0.05);
+    }
+    engine.onPointerUp(center.x + 40, center.y);
+    expect(['shattered', 'kneading']).toContain(engine.getHudSnapshot().phase);
+
+    // 5. Kneading increases dough marbling (marbleMix)
+    const mixBefore = engine.getRenderSnapshot().marbleMix;
+    engine.onPointerDown(center.x, center.y);
+    for (let i = 1; i <= 8; i++) {
+      engine.onPointerMove(center.x + Math.cos(i) * 45, center.y + Math.sin(i) * 45);
+      engine.update(0.02);
+    }
+    engine.onPointerUp(center.x, center.y);
+    expect(engine.getRenderSnapshot().marbleMix).toBeGreaterThan(mixBefore);
   });
 });

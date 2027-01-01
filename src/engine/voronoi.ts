@@ -4,6 +4,7 @@ import type {
   ShardPolygon,
   ShellLayerSpec,
   ShellMaterial,
+  ShellPlate,
 } from '../types/game';
 
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5)); // ~2.399963 rad
@@ -932,3 +933,309 @@ export function generateFakeScreenCracks(
 
   return segments;
 }
+
+// ============================================================================
+// Progressive Voronoi Shell Plate Peeling & Mosaic Fracture System
+// ============================================================================
+
+function pointInPolygon(px: number, py: number, poly: Point2D[]): boolean {
+  let inside = false;
+  const n = poly.length;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi + EPSILON) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function computePlateRadius(points: Point2D[], centroid: Point2D): number {
+  let maxDist = 0;
+  for (let i = 0; i < points.length; i++) {
+    const d = Math.hypot(points[i].x - centroid.x, points[i].y - centroid.y);
+    if (d > maxDist) maxDist = d;
+  }
+  return maxDist;
+}
+
+/**
+ * Pre-tessellates a squishy's active shell layer into irregular organic Voronoi plates
+ * covering 100% of the silhouette bounding box so pinching any region immediately cracks
+ * and detaches real chunks right under the player's finger.
+ */
+export function generateShellPlates(
+  rx: number,
+  ry: number,
+  material: ShellMaterial,
+  count = 18
+): ShellPlate[] {
+  const safeRx = Math.max(16, safeFinite(rx, 96));
+  const safeRy = Math.max(16, safeFinite(ry, 96));
+  const targetCount = clamp(Math.round(safeFinite(count, 18)), 8, 36);
+  const padRx = safeRx * 1.08;
+  const padRy = safeRy * 1.08;
+
+  // Rounded-box superellipse covers round fruits, square puddings, tall phones & scalloped tarts cleanly
+  const contour = buildShellContour(padRx, padRy, 5.2, 32);
+
+  // Distribute seeds in organic golden-spiral + jitter pattern with pairwise repulsion
+  const seeds: Point2D[] = [];
+  const phase = Math.random() * Math.PI * 2;
+  for (let i = 0; i < targetCount; i++) {
+    const frac = Math.sqrt((i + 0.55) / targetCount);
+    const angle = phase + i * GOLDEN_ANGLE + (Math.random() - 0.5) * 0.42;
+    const raw: Point2D = {
+      x: Math.cos(angle) * padRx * frac * 0.94,
+      y: Math.sin(angle) * padRy * frac * 0.94,
+    };
+    seeds.push({
+      x: clamp(raw.x, -padRx * 0.9, padRx * 0.9),
+      y: clamp(raw.y, -padRy * 0.9, padRy * 0.9),
+    });
+  }
+
+  const minSep = Math.max(8, (Math.min(padRx, padRy) * 1.65) / Math.sqrt(targetCount));
+  for (let iter = 0; iter < 4; iter++) {
+    for (let i = 0; i < seeds.length; i++) {
+      for (let j = i + 1; j < seeds.length; j++) {
+        const dx = seeds[j].x - seeds[i].x;
+        const dy = seeds[j].y - seeds[i].y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minSep) {
+          const ux = dist > EPSILON ? dx / dist : Math.cos(i * GOLDEN_ANGLE);
+          const uy = dist > EPSILON ? dy / dist : Math.sin(i * GOLDEN_ANGLE);
+          const push = (minSep - dist) * 0.5;
+          seeds[i] = {
+            x: clamp(seeds[i].x - ux * push, -padRx * 0.9, padRx * 0.9),
+            y: clamp(seeds[i].y - uy * push, -padRy * 0.9, padRy * 0.9),
+          };
+          seeds[j] = {
+            x: clamp(seeds[j].x + ux * push, -padRx * 0.9, padRx * 0.9),
+            y: clamp(seeds[j].y + uy * push, -padRy * 0.9, padRy * 0.9),
+          };
+        }
+      }
+    }
+  }
+
+  const plates: ShellPlate[] = [];
+  let nextId = 1;
+  // Slightly tighter cells for flaky pastry/ice, chunkier plates for glossy wax/ceramic
+  const minArea = material === 'pastry' ? 18 : 24;
+
+  for (let i = 0; i < seeds.length; i++) {
+    const si = seeds[i];
+    let cell = contour;
+    for (let j = 0; j < seeds.length; j++) {
+      if (i === j) continue;
+      const sj = seeds[j];
+      const dx = sj.x - si.x;
+      const dy = sj.y - si.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= EPSILON) continue;
+      cell = clipPolygonByHalfPlane(
+        cell,
+        (si.x + sj.x) * 0.5,
+        (si.y + sj.y) * 0.5,
+        dx / d,
+        dy / d
+      );
+      if (cell.length < 3) break;
+    }
+
+    if (cell.length < 3) continue;
+    const cleaned = simplifyShardVertices(cell, 1.4);
+    if (cleaned.length < 3) continue;
+
+    const { x: cx, y: cy, area } = computePolygonCentroid(cleaned);
+    if (!Number.isFinite(area) || area < minArea) continue;
+
+    const centroid = { x: cx, y: cy };
+    plates.push({
+      id: nextId++,
+      points: cleaned,
+      centroid,
+      area,
+      radius: computePlateRadius(cleaned, centroid),
+      cracked: false,
+      broken: false,
+      shiftX: 0,
+      shiftY: 0,
+      shiftAngle: 0,
+      subLevel: 0,
+    });
+  }
+
+  return plates;
+}
+
+/**
+ * Finds the unbroken shell plate directly under `(localX, localY)` plus its closest
+ * unbroken neighbors within `radius`, ordered by distance to the finger touch point.
+ */
+export function findPlatesNearPoint(
+  plates: ShellPlate[],
+  localX: number,
+  localY: number,
+  radius: number,
+  maxCount = 3
+): ShellPlate[] {
+  const safeX = safeFinite(localX, 0);
+  const safeY = safeFinite(localY, 0);
+  const safeRadius = Math.max(12, safeFinite(radius, 52));
+  const limit = Math.max(1, Math.floor(maxCount));
+
+  const candidates: Array<{ plate: ShellPlate; dist: number; directHit: boolean }> = [];
+  for (let i = 0; i < plates.length; i++) {
+    const p = plates[i];
+    if (p.broken) continue;
+    const cx = p.centroid.x + p.shiftX;
+    const cy = p.centroid.y + p.shiftY;
+    const dist = Math.hypot(cx - safeX, cy - safeY);
+    const directHit = pointInPolygon(safeX - p.shiftX, safeY - p.shiftY, p.points);
+    if (directHit || dist <= safeRadius + p.radius * 0.45) {
+      candidates.push({ plate: p, dist: directHit ? -1000 + dist : dist, directHit });
+    }
+  }
+
+  // Fallback: if pointer hit slightly inside an already-broken hole, grab the closest unbroken rim plate!
+  if (candidates.length === 0) {
+    let best: ShellPlate | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < plates.length; i++) {
+      const p = plates[i];
+      if (p.broken) continue;
+      const d = Math.hypot(p.centroid.x + p.shiftX - safeX, p.centroid.y + p.shiftY - safeY);
+      if (d < bestDist) {
+        bestDist = d;
+        best = p;
+      }
+    }
+    return best && bestDist <= safeRadius * 2.2 ? [best] : [];
+  }
+
+  candidates.sort((a, b) => a.dist - b.dist);
+  return candidates.slice(0, limit).map((c) => c.plate);
+}
+
+/**
+ * Subdivides a cracked shell plate cleanly into 2 smaller irregular convex fragments
+ * for authentic secondary crumbling ("越捏越碎") while squeezing or kneading.
+ */
+export function subdividePlate(plate: ShellPlate, nextIdStart: number): ShellPlate[] {
+  if (plate.points.length < 3 || plate.area < 140 || (plate.subLevel ?? 0) >= 1) {
+    return [plate];
+  }
+
+  const angle = Math.random() * Math.PI;
+  const nx = Math.cos(angle);
+  const ny = Math.sin(angle);
+  const jitter = (Math.random() - 0.5) * plate.radius * 0.18;
+  const mx = plate.centroid.x + nx * jitter;
+  const my = plate.centroid.y + ny * jitter;
+
+  const halfA = simplifyShardVertices(
+    clipPolygonByHalfPlane(plate.points, mx, my, nx, ny),
+    1.2
+  );
+  const halfB = simplifyShardVertices(
+    clipPolygonByHalfPlane(plate.points, mx, my, -nx, -ny),
+    1.2
+  );
+
+  const out: ShellPlate[] = [];
+  let id = nextIdStart;
+  for (const poly of [halfA, halfB]) {
+    if (poly.length < 3) continue;
+    const { x: cx, y: cy, area } = computePolygonCentroid(poly);
+    if (!Number.isFinite(area) || area < 30) continue;
+    const centroid = { x: cx, y: cy };
+    const pushDirX = cx - mx;
+    const pushDirY = cy - my;
+    const pushLen = Math.hypot(pushDirX, pushDirY) || 1;
+    out.push({
+      id: id++,
+      points: poly,
+      centroid,
+      area,
+      radius: computePlateRadius(poly, centroid),
+      cracked: true,
+      broken: false,
+      shiftX: plate.shiftX + (pushDirX / pushLen) * 3.5,
+      shiftY: plate.shiftY + (pushDirY / pushLen) * 3.5,
+      shiftAngle: plate.shiftAngle + (Math.random() - 0.5) * 0.14,
+      subLevel: (plate.subLevel ?? 0) + 1,
+    });
+  }
+
+  return out.length >= 2 ? out : [plate];
+}
+
+/**
+ * Detaches a single Voronoi ShellPlate from the squishy and launches it as a 2.5D
+ * tumbling ShardPolygon carrying the exact matching crust geometry & sprite UV origin.
+ */
+export function detachPlateAsShard(
+  plate: ShellPlate,
+  impactWorld: Point2D,
+  cx: number,
+  cy: number,
+  scaleX: number,
+  scaleY: number,
+  layer: ShellLayerSpec,
+  shardId: number,
+  spriteUrl?: string,
+  rx?: number,
+  ry?: number,
+  boost = 1
+): ShardPolygon {
+  const profile = MATERIAL_PROFILES[layer.material] ?? MATERIAL_PROFILES.wax;
+  const safeScaleX = Math.max(0.5, safeFinite(scaleX, 1));
+  const safeScaleY = Math.max(0.5, safeFinite(scaleY, 1));
+
+  const worldX = cx + (plate.centroid.x + plate.shiftX) * safeScaleX;
+  const worldY = cy + (plate.centroid.y + plate.shiftY) * safeScaleY;
+
+  // Convert polygon vertices to shard-centroid-local coordinates
+  const localPoints: Point2D[] = plate.points.map((pt) => ({
+    x: (pt.x - plate.centroid.x) * safeScaleX,
+    y: (pt.y - plate.centroid.y) * safeScaleY,
+  }));
+
+  // Outward radial velocity away from impact & squishy center
+  const dx = worldX - impactWorld.x + (worldX - cx) * 0.45;
+  const dy = worldY - impactWorld.y + (worldY - cy) * 0.45;
+  const dist = Math.hypot(dx, dy);
+  const angle = dist > 2 ? Math.atan2(dy, dx) : Math.random() * Math.PI * 2;
+  const speed = (180 + Math.random() * 210) * profile.speedMult * clamp(boost, 0.55, 1.8);
+
+  return {
+    id: shardId,
+    points: localPoints,
+    x: worldX,
+    y: worldY,
+    vx: Math.cos(angle) * speed + (Math.random() - 0.5) * 65,
+    vy: Math.sin(angle) * speed - profile.upwardBias * (0.75 + Math.random() * 0.5),
+    angle: plate.shiftAngle,
+    vAngle: (Math.random() < 0.5 ? -1 : 1) * (3.5 + Math.random() * 7.5) * profile.spinMult,
+    tilt: Math.random() * Math.PI * 0.5,
+    vTilt: (Math.random() < 0.5 ? -1 : 1) * (5 + Math.random() * 8) * profile.tiltMult,
+    color: layer.color,
+    highlightColor: layer.highlightColor,
+    rimColor: layer.rimColor,
+    material: layer.material,
+    scale: 1,
+    settled: false,
+    alpha: 1,
+    spriteUrl,
+    sourceCentroid: { x: plate.centroid.x, y: plate.centroid.y },
+    sourceRx: rx,
+    sourceRy: ry,
+  };
+}
+

@@ -6,6 +6,7 @@ import type {
   SquishyDef,
   ToppingStyle,
 } from '../types/game';
+import { getSquishySprite } from './spriteCache';
 
 /**
  * Deterministic lightweight PRNG (Mulberry32) so sprinkles, dust, gold flakes,
@@ -2794,6 +2795,49 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
+  // If this catalog item has a photorealistic studio macro sprite, render it directly!
+  if (def.spriteUrl && !def.isCustom) {
+    const sprite = getSquishySprite(def.spriteUrl, () => {
+      // Only re-render if canvas still represents this same squishy (prevents race on slot change)
+      if (!canvas.dataset.previewId || canvas.dataset.previewId === def.id) {
+        drawMiniPreview(canvas, def);
+      }
+    });
+    canvas.dataset.previewId = def.id;
+
+    if (sprite) {
+      const pad = Math.min(w, h) * 0.06;
+      const boxW = w - pad * 2;
+      const boxH = h - pad * 2;
+
+      ctx.save();
+      // Subtle grounded studio shadow beneath the photorealistic squishy
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(w * 0.5, h * 0.84, boxW * 0.36, boxH * 0.085, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle warm metallic glow for SSR / Secret collectibles
+      if (def.rarity === 'ssr' || def.rarity === 'secret') {
+        const aura = ctx.createRadialGradient(w * 0.5, h * 0.5, boxW * 0.1, w * 0.5, h * 0.5, boxW * 0.52);
+        aura.addColorStop(0, def.rarity === 'secret' ? 'rgba(218, 175, 92, 0.26)' : 'rgba(202, 160, 232, 0.22)');
+        aura.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(w * 0.5, h * 0.5, boxW * 0.52, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(sprite, pad, pad * 0.85, boxW, boxH);
+      ctx.restore();
+      return;
+    }
+  } else {
+    canvas.dataset.previewId = def.id;
+  }
+
   const cx = w * 0.5;
   const cy = h * 0.52;
   const aspect = Math.max(0.62, Math.min(1.62, def.aspectRatio || 1));
@@ -2827,9 +2871,9 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
   ctx.save();
   ctx.translate(cx, cy - stackLift);
 
-  // Subtle pastel rarity halo for SSR & Secret collectibles
+  // Subtle metallic rarity halo for SSR & Secret collectibles
   if (def.rarity === 'ssr' || def.rarity === 'secret') {
-    const auraColor = def.rarity === 'secret' ? 'rgba(255, 206, 86, 0.32)' : 'rgba(255, 160, 224, 0.3)';
+    const auraColor = def.rarity === 'secret' ? 'rgba(218, 175, 92, 0.28)' : 'rgba(202, 160, 232, 0.24)';
     const aura = ctx.createRadialGradient(0, 0, Math.min(rx, ry) * 0.25, 0, 0, Math.max(rx, ry) * 1.4);
     aura.addColorStop(0, auraColor);
     aura.addColorStop(1, 'rgba(255, 255, 255, 0)');
@@ -2842,7 +2886,7 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
   // Soft studio contact shadow underneath miniature (adjusted for stacked inner layers)
   ctx.save();
   ctx.translate(0, ry * 0.92 + extraLayerCount * layerStep);
-  ctx.fillStyle = 'rgba(168, 114, 132, 0.2)';
+  ctx.fillStyle = 'rgba(30, 24, 28, 0.22)';
   ctx.beginPath();
   ctx.ellipse(0, 0, rx * 0.78, Math.max(4, ry * 0.2), 0, 0, Math.PI * 2);
   ctx.fill();
@@ -2852,7 +2896,6 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
   drawShapeExteriorBack(ctx, def.shape, rx, ry, outerLayer, 0, 'happy');
 
   // 1b. Stacked lower-rim glimpses for nested inner shell layers (def.layers[1..])
-  // Rendered from deepest layer forward so DIY Layer 2/3 & multi-layer thumbnails clearly show every color!
   for (let idx = extraLayerCount; idx >= 1; idx--) {
     const innerLayer = def.layers[idx];
     if (!innerLayer) continue;
@@ -2863,8 +2906,8 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
     traceDessertPath(ctx, def.shape, rx, ry);
     ctx.fillStyle = innerLayer.color;
     ctx.fill();
-    ctx.strokeStyle = withAlpha(innerLayer.rimColor, 0.8);
-    ctx.lineWidth = Math.max(1.2, Math.min(w, h) * 0.016);
+    ctx.strokeStyle = withAlpha(innerLayer.rimColor, 0.68);
+    ctx.lineWidth = Math.max(1.0, Math.min(w, h) * 0.014);
     ctx.stroke();
     ctx.restore();
   }
@@ -2873,25 +2916,19 @@ export function drawMiniPreview(canvas: HTMLCanvasElement, def: SquishyDef): voi
   ctx.save();
   traceDessertPath(ctx, def.shape, rx, ry);
   ctx.clip();
-  drawShapeDetails(ctx, def.shape, rx, ry, outerLayer, 'happy', 0, def.kawaiiFace);
+  drawShapeDetails(ctx, def.shape, rx, ry, outerLayer, 'happy', 0, false);
   ctx.restore();
 
-  // 3. Crisp boutique contour rim
+  // 3. Subtle studio edge rim
   ctx.save();
   traceDessertPath(ctx, def.shape, rx, ry);
-  ctx.strokeStyle = withAlpha(outerLayer.rimColor, 0.78);
-  ctx.lineWidth = Math.max(1.4, Math.min(w, h) * 0.02);
+  ctx.strokeStyle = withAlpha(outerLayer.rimColor, 0.56);
+  ctx.lineWidth = Math.max(1.1, Math.min(w, h) * 0.015);
   ctx.stroke();
   ctx.restore();
 
   // 4. Exterior front accents
   drawShapeExteriorFront(ctx, def.shape, rx, ry, outerLayer, 0, 'happy');
-
-  // 5. Tiny corner sparkle glint for SSR / Secret thumbnails
-  if (def.rarity === 'ssr' || def.rarity === 'secret') {
-    const starCol = def.rarity === 'secret' ? '#FFD24C' : '#FF8FD4';
-    drawFourPointStar(ctx, rx * 0.96, -ry * 0.88, Math.max(5, Math.min(w, h) * 0.085), starCol);
-  }
 
   ctx.restore();
 }

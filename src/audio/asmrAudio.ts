@@ -77,7 +77,7 @@ interface AudioBuffersCache {
 }
 
 const EPS = 0.0001;
-const DEFAULT_VOLUME = 0.85;
+const DEFAULT_VOLUME = 0.94;
 const DEFAULT_SNOW_COOLDOWN_MS = 45;
 
 /** C-major pentatonic frequencies spanning C5 to E7 for joyful Fever combo pops. */
@@ -194,6 +194,63 @@ function defaultNowMs(): number {
   return Date.now();
 }
 
+function isIosWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  const platform = navigator.platform || '';
+  const maxTouchPoints = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+  return platform === 'MacIntel' && maxTouchPoints > 1;
+}
+
+let cachedSilentWavDataUri: string | null = null;
+
+/**
+ * Generates a valid 0.1s 22050Hz 16-bit mono PCM silent WAV data URI for waking
+ * iOS WKWebView's AVAudioSession playback route when navigator.audioSession is unavailable.
+ */
+function getSilentWavDataUri(): string | null {
+  if (cachedSilentWavDataUri) return cachedSilentWavDataUri;
+  if (typeof btoa !== 'function') return null;
+
+  const sampleRate = 22050;
+  const numSamples = 2205;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = numSamples * blockAlign;
+  const buffer = new Uint8Array(44 + dataSize);
+  const view = new DataView(buffer.buffer);
+
+  // "RIFF"
+  view.setUint32(0, 0x52494646, false);
+  view.setUint32(4, 36 + dataSize, true);
+  // "WAVE"
+  view.setUint32(8, 0x57415645, false);
+  // "fmt "
+  view.setUint32(12, 0x666d7420, false);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  // "data"
+  view.setUint32(36, 0x64617461, false);
+  view.setUint32(40, dataSize, true);
+
+  let binary = '';
+  const chunkSize = 0x1000;
+  for (let i = 0; i < buffer.length; i += chunkSize) {
+    const slice = buffer.subarray(i, Math.min(buffer.length, i + chunkSize));
+    binary += String.fromCharCode(...slice);
+  }
+  cachedSilentWavDataUri = `data:audio/wav;base64,${btoa(binary)}`;
+  return cachedSilentWavDataUri;
+}
+
 function createDefaultBrowserContext(): AudioContext | null {
   if (typeof globalThis === 'undefined') return null;
   const g = globalThis as unknown as {
@@ -211,14 +268,17 @@ function createDefaultBrowserContext(): AudioContext | null {
 
 /**
  * 100% Procedural Web Audio ASMR Engine for 《爽捏之！多巴胺脆皮盲盒》.
- * Synthesizes tactile shell knocks, hairline micro-cracks, staggered stereo shatters,
- * gooey core bursts, rate-limited snow-crunch kneading, and twist sound effects with
- * zero external audio assets and safe headless/Node fallback.
+ * Synthesizes tactile shell knocks, hairline micro-cracks, piece-by-piece partial cracks,
+ * staggered stereo shatters, gooey core bursts, rate-limited snow-crunch kneading, and twist
+ * sound effects with zero external audio assets and robust iOS/Android mobile browser unlock.
  */
 export class AsmrAudioEngine {
   private ctx: AudioContext | null = null;
   private initialized = false;
   private disposed = false;
+  private contextKicked = false;
+  private pageHidden = false;
+  private iosSilentAudio: HTMLAudioElement | null = null;
 
   private inputBus: GainNode | null = null;
   private masterGain: GainNode | null = null;
@@ -248,27 +308,78 @@ export class AsmrAudioEngine {
   }
 
   /**
-   * Lazily creates the AudioContext + master studio bus and resumes suspended contexts
-   * after a user gesture. Safe to call repeatedly and in headless environments.
+   * Lazily creates the AudioContext + master studio bus and resumes suspended/interrupted contexts
+   * after a user gesture. Sets iOS Safari's 'playback' AudioSession (to bypass the physical silent
+   * switch), runs a synchronous 1-sample silent-buffer wake-up, and starts the iOS WKWebView
+   * fallback silent <audio> route when navigator.audioSession is unavailable.
    */
   public unlock(): boolean {
     if (this.disposed) return false;
-    const ctx = this.ensureReady();
-    if (!ctx) return false;
 
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      try {
-        const res = ctx.resume();
-        if (res && typeof (res as Promise<void>).catch === 'function') {
-          (res as Promise<void>).catch(() => {
-            // Ignore autoplay rejection until next user gesture.
-          });
-        }
-      } catch {
-        // Ignore synchronous resume errors.
-      }
+    // Declare 'playback' audio session BEFORE creating/resuming AudioContext (iOS 16.4+/17+ Safari)
+    if (!this.muted) {
+      this.ensurePlaybackAudioSession();
     }
+
+    const ctx = this.ensureReady();
+    if (!ctx) {
+      this.syncIosSilentChannel(true);
+      return false;
+    }
+
+    const state = ctx.state as string;
+    if (state !== 'running' && state !== 'closed') {
+      this.kickAudioContext(ctx);
+      if (typeof ctx.resume === 'function') {
+        try {
+          const res = ctx.resume();
+          if (res && typeof (res as Promise<void>).catch === 'function') {
+            (res as Promise<void>).catch(() => {
+              // Ignore autoplay rejection until next user gesture.
+            });
+          }
+        } catch {
+          // Ignore synchronous resume errors.
+        }
+      }
+    } else if (state === 'running' && !this.contextKicked) {
+      this.kickAudioContext(ctx);
+    }
+
+    // Wake iOS WKWebView playback audio route for browsers without navigator.audioSession
+    this.syncIosSilentChannel(true);
     return true;
+  }
+
+  /**
+   * Handles mobile browser tab-switch / lock-screen visibility transitions cleanly.
+   */
+  public handleVisibilityChange(hidden: boolean): void {
+    if (this.disposed) return;
+    this.pageHidden = Boolean(hidden);
+
+    if (this.pageHidden) {
+      this.pauseIosSilentChannel();
+      return;
+    }
+
+    if (!this.muted) {
+      this.ensurePlaybackAudioSession();
+      if (this.ctx) {
+        const state = this.ctx.state as string;
+        if (state !== 'running' && state !== 'closed' && typeof this.ctx.resume === 'function') {
+          try {
+            const res = this.ctx.resume();
+            if (res && typeof (res as Promise<void>).catch === 'function') {
+              (res as Promise<void>).catch(() => {});
+            }
+          } catch {
+            // Safe ignore.
+          }
+        }
+      }
+      this.syncIosSilentChannel(false);
+    }
   }
 
   /**
@@ -289,6 +400,12 @@ export class AsmrAudioEngine {
   public setMuted(muted: boolean): void {
     this.muted = Boolean(muted);
     this.syncMasterGain();
+    if (this.muted) {
+      this.pauseIosSilentChannel();
+    } else if (!this.pageHidden) {
+      this.ensurePlaybackAudioSession();
+      this.syncIosSilentChannel(true);
+    }
   }
 
   public isMuted(): boolean {
@@ -309,6 +426,7 @@ export class AsmrAudioEngine {
    */
   public dispose(): void {
     this.disposed = true;
+    this.teardownIosSilentAudio();
     if (this.ctx && !this.externalContext && typeof this.ctx.close === 'function') {
       try {
         const res = this.ctx.close();
@@ -324,6 +442,7 @@ export class AsmrAudioEngine {
     this.masterGain = null;
     this.buffers = null;
     this.initialized = false;
+    this.contextKicked = false;
   }
 
   // ---------------------------------------------------------------------------
@@ -661,6 +780,90 @@ export class AsmrAudioEngine {
         freqStart: profile.clinkFreqs[0] * pitchScale * this.jitter(0.08),
         freqEnd: profile.clinkFreqs[0] * pitchScale * 0.62,
         pan,
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2b. Piece-by-Piece Partial Shell Flake ("咔嚓！碎掉一块")
+  // ---------------------------------------------------------------------------
+
+  public playPartialCrack(
+    material: ShellMaterial,
+    progress01: number,
+    layerDepth = 0,
+  ): void {
+    const ctx = this.preparePlayback();
+    if (!ctx) return;
+
+    const p = clamp01(progress01);
+    const depth = clamp(layerDepth, 0, 8);
+    const layerPitchMult = Math.pow(2, (depth * 2.0) / 12);
+    const pitchLift = (0.94 + p * 0.24) * layerPitchMult;
+    const profile = MATERIAL_PROFILES[material];
+    const now = ctx.currentTime;
+    const energy = 0.72 + p * 0.28;
+
+    // Punchy thumb-crunch hollow body snap
+    const snapHz = clamp(profile.bodySnapHz * 1.12 * pitchLift * this.jitter(0.06), 190, 620);
+    this.scheduleTone(ctx, {
+      type: 'triangle',
+      startTime: now,
+      duration: 0.044,
+      attack: 0.0012,
+      peakGain: 0.34 * energy,
+      freqStart: snapHz,
+      freqEnd: Math.max(105, snapHz * 0.45),
+      pan: this.randRange(-0.18, 0.18),
+    });
+
+    // Sharp brittle fracture impulse
+    this.scheduleNoiseBurst(ctx, {
+      kind: 'click',
+      startTime: now,
+      duration: 0.014,
+      attack: 0.0007,
+      peakGain: 0.34 * energy,
+      filterType: 'bandpass',
+      freqStart: clamp(profile.microCrackHz * 0.95 * pitchLift, 700, 12000),
+      q: 1.8,
+      pan: this.randRange(-0.22, 0.22),
+    });
+
+    // 4–6 staggered stereo flake bursts simulating 2–3 Voronoi shell plates snapping off
+    const flakeCount = 4 + Math.round(p * 2);
+    for (let i = 0; i < flakeCount; i++) {
+      const stagger = (i * 0.0065 + this.randRange(0, 0.0045));
+      const t = now + stagger;
+      const bandFreq =
+        this.randRange(profile.shardBandMinHz, profile.shardBandMaxHz) * pitchLift;
+      this.scheduleNoiseBurst(ctx, {
+        kind: i % 2 === 0 ? profile.shardNoise : 'white',
+        startTime: t,
+        duration: this.randRange(0.015, 0.032),
+        attack: 0.0009,
+        peakGain: 0.24 * energy * (1 - i * 0.1),
+        filterType: 'bandpass',
+        freqStart: bandFreq,
+        freqEnd: bandFreq * 0.78,
+        q: profile.shardQ,
+        pan: this.randRange(-0.72, 0.72),
+      });
+    }
+
+    // 2 brittle falling-shard clinks
+    const [clinkLo, clinkHi] = profile.clinkFreqs;
+    for (let i = 0; i < 2; i++) {
+      const freq = this.randRange(clinkLo, clinkHi) * pitchLift;
+      this.scheduleTone(ctx, {
+        type: 'sine',
+        startTime: now + 0.012 + i * 0.013,
+        duration: 0.034,
+        attack: 0.0008,
+        peakGain: (material === 'pastry' ? 0.06 : 0.11) * energy,
+        freqStart: freq,
+        freqEnd: freq * 0.94,
+        pan: this.randRange(-0.65, 0.65),
       });
     }
   }
@@ -1798,18 +2001,24 @@ export class AsmrAudioEngine {
 
   private preparePlayback(): AudioContext | null {
     if (this.muted || this.disposed) return null;
+    this.ensurePlaybackAudioSession();
     const ctx = this.ensureReady();
     if (!ctx) return null;
 
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      try {
-        const res = ctx.resume();
-        if (res && typeof (res as Promise<void>).catch === 'function') {
-          (res as Promise<void>).catch(() => {});
+    const state = ctx.state as string;
+    if (state !== 'running' && state !== 'closed') {
+      this.kickAudioContext(ctx);
+      if (typeof ctx.resume === 'function') {
+        try {
+          const res = ctx.resume();
+          if (res && typeof (res as Promise<void>).catch === 'function') {
+            (res as Promise<void>).catch(() => {});
+          }
+        } catch {
+          // Ignore resume errors.
         }
-      } catch {
-        // Ignore resume errors.
       }
+      this.syncIosSilentChannel(true);
     }
     return ctx;
   }
@@ -1831,13 +2040,139 @@ export class AsmrAudioEngine {
   }
 
   /**
+   * Declares iOS 16.4+/17+ Safari AudioSession type = 'playback' so Web Audio bypasses
+   * the physical iPhone ring/silent switch.
+   */
+  private ensurePlaybackAudioSession(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const nav = navigator as Navigator & { audioSession?: { type?: string } };
+    const session = nav.audioSession;
+    if (!session) return false;
+    try {
+      if (session.type !== 'playback') {
+        session.type = 'playback';
+      }
+      return session.type === 'playback';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Plays a synchronous 1-sample silent buffer inside a user gesture to prime WebKit's
+   * audio output hardware cleanly.
+   */
+  private kickAudioContext(ctx: AudioContext): void {
+    try {
+      const sr = Math.max(8000, Math.min(48000, ctx.sampleRate || 22050));
+      const buf = ctx.createBuffer(1, 1, sr);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+      this.contextKicked = true;
+    } catch {
+      // Safe fallback in constrained environments.
+    }
+  }
+
+  /**
+   * Keeps an inline silent playsInline <audio loop> active on iOS WKWebView browsers
+   * (Chrome iOS, WeChat iOS, older Safari) that lack navigator.audioSession, keeping
+   * AVAudioSession in Playback category while the game tab is visible and unmuted.
+   */
+  private syncIosSilentChannel(fromUserGesture: boolean): void {
+    if (this.disposed) return;
+
+    const hasNativeSession = !this.muted && this.ensurePlaybackAudioSession();
+    if (hasNativeSession || !isIosWebKit() || typeof Audio === 'undefined') {
+      this.pauseIosSilentChannel();
+      return;
+    }
+
+    const shouldPlay = !this.muted && !this.pageHidden && (fromUserGesture || this.iosSilentAudio !== null);
+    if (!shouldPlay) {
+      this.pauseIosSilentChannel();
+      return;
+    }
+
+    if (!this.iosSilentAudio) {
+      const silentUri = getSilentWavDataUri();
+      if (!silentUri) return;
+      try {
+        const audio = new Audio();
+        audio.loop = true;
+        audio.preload = 'auto';
+        audio.muted = false;
+        audio.volume = 1;
+        (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        audio.setAttribute?.('playsinline', '');
+        audio.setAttribute?.('webkit-playsinline', '');
+        audio.src = silentUri;
+        this.iosSilentAudio = audio;
+      } catch {
+        this.iosSilentAudio = null;
+        return;
+      }
+    }
+
+    try {
+      if (this.iosSilentAudio.paused) {
+        const audio = this.iosSilentAudio;
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (this.disposed || this.muted || this.pageHidden) {
+                try {
+                  audio.pause();
+                } catch {
+                  // Safe ignore.
+                }
+              }
+            })
+            .catch(() => {
+              // Autoplay blocked until next gesture; capture listeners will retry cleanly.
+            });
+        }
+      }
+    } catch {
+      // Safe ignore.
+    }
+  }
+
+  private pauseIosSilentChannel(): void {
+    if (!this.iosSilentAudio) return;
+    try {
+      if (!this.iosSilentAudio.paused) {
+        this.iosSilentAudio.pause();
+      }
+    } catch {
+      // Safe ignore.
+    }
+  }
+
+  private teardownIosSilentAudio(): void {
+    if (!this.iosSilentAudio) return;
+    const audio = this.iosSilentAudio;
+    this.iosSilentAudio = null;
+    try {
+      audio.pause();
+      audio.removeAttribute?.('src');
+      audio.load?.();
+    } catch {
+      // Ignore teardown issues in headless environments.
+    }
+  }
+
+  /**
    * Builds the Warm Studio ASMR Master Chain:
-   * inputBus -> warmLowShelf (+2dB @ 180Hz) -> tactilePresence (+1.6dB @ 3.6kHz)
-   *          -> studioAir (+1.2dB @ 8.5kHz) -> softDynamicsCompressor -> masterGain -> destination
+   * inputBus -> warmLowShelf (+2.2dB @ 180Hz) -> tactilePresence (+2.4dB @ 3.4kHz)
+   *          -> studioAir (+1.4dB @ 8.5kHz) -> softDynamicsCompressor -> masterGain -> destination
    */
   private buildMasterChain(ctx: AudioContext): void {
     const inputBus = ctx.createGain();
-    this.setParam(inputBus.gain, 0.92, ctx.currentTime);
+    this.setParam(inputBus.gain, 1.08, ctx.currentTime);
 
     const masterGain = ctx.createGain();
     this.setParam(masterGain.gain, this.muted ? 0 : this.volume, ctx.currentTime);
@@ -1848,18 +2183,18 @@ export class AsmrAudioEngine {
       const warmLowShelf = ctx.createBiquadFilter();
       warmLowShelf.type = 'lowshelf';
       this.setParam(warmLowShelf.frequency, 180, ctx.currentTime);
-      this.setParam(warmLowShelf.gain, 2.0, ctx.currentTime);
+      this.setParam(warmLowShelf.gain, 2.2, ctx.currentTime);
 
       const tactilePresence = ctx.createBiquadFilter();
       tactilePresence.type = 'peaking';
-      this.setParam(tactilePresence.frequency, 3600, ctx.currentTime);
-      this.setParam(tactilePresence.Q, 0.9, ctx.currentTime);
-      this.setParam(tactilePresence.gain, 1.6, ctx.currentTime);
+      this.setParam(tactilePresence.frequency, 3400, ctx.currentTime);
+      this.setParam(tactilePresence.Q, 0.85, ctx.currentTime);
+      this.setParam(tactilePresence.gain, 2.4, ctx.currentTime);
 
       const studioAir = ctx.createBiquadFilter();
       studioAir.type = 'highshelf';
       this.setParam(studioAir.frequency, 8500, ctx.currentTime);
-      this.setParam(studioAir.gain, 1.2, ctx.currentTime);
+      this.setParam(studioAir.gain, 1.4, ctx.currentTime);
 
       chainTail.connect(warmLowShelf);
       warmLowShelf.connect(tactilePresence);
@@ -1869,9 +2204,9 @@ export class AsmrAudioEngine {
 
     if (typeof ctx.createDynamicsCompressor === 'function') {
       const compressor = ctx.createDynamicsCompressor();
-      this.setParam(compressor.threshold, -14, ctx.currentTime);
-      this.setParam(compressor.knee, 16, ctx.currentTime);
-      this.setParam(compressor.ratio, 4.5, ctx.currentTime);
+      this.setParam(compressor.threshold, -11, ctx.currentTime);
+      this.setParam(compressor.knee, 14, ctx.currentTime);
+      this.setParam(compressor.ratio, 4.0, ctx.currentTime);
       this.setParam(compressor.attack, 0.003, ctx.currentTime);
       this.setParam(compressor.release, 0.14, ctx.currentTime);
 
